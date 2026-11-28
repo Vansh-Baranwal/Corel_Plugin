@@ -93,6 +93,15 @@ bool ComputeCurveHandleAnchor(
     double* out_nx,
     double* out_ny);
 
+/** Reads the serialized base Curve from `shape.Properties` (with source-shape fallback). */
+ComPtr<IDispatch> ReadStoredBaseCurve(IDispatch* doc, IDispatch* shape);
+
+/** Splits any Curve into classified outer/inner SubPath containers. */
+bool ClassifyCurveIntoBoundary(
+    IDispatch* doc,
+    IDispatch* full_curve,
+    ExtractedBoundary* out);
+
 /** Converts a value using `Application.ConvertUnits`, with exact fallback. */
 double AppConvertUnits(IDispatch* app, double value, int from_unit, int to_unit);
 

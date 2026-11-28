@@ -134,6 +134,35 @@ void TestDragProjectionAndFormatting() {
     std::cout << "[PASS] TestDragProjectionAndFormatting\n";
 }
 
+void TestCurveSerializationRoundTrip() {
+    SerializedSubpath outer;
+    outer.closed = true;
+    outer.start_x = 0.0;
+    outer.start_y = 0.0;
+    outer.segments.push_back({0, 10.0, 0.0, 0, 0, 0, 0});
+    outer.segments.push_back({1, 10.0, 10.0, 12.0, 3.0, 12.0, 7.0});
+    outer.segments.push_back({0, 0.0, 0.0, 0, 0, 0, 0});
+
+    SerializedSubpath hole;
+    hole.closed = true;
+    hole.start_x = 3.0;
+    hole.start_y = 3.0;
+    hole.segments.push_back({0, 7.0, 3.0, 0, 0, 0, 0});
+
+    std::vector<SerializedSubpath> input = {outer, hole};
+    const std::wstring encoded = SerializeCurveData(input);
+    std::vector<SerializedSubpath> decoded;
+    assert(DeserializeCurveData(encoded, &decoded));
+    assert(decoded.size() == 2);
+    assert(decoded[0].closed && decoded[0].segments.size() == 3);
+    assert(decoded[0].segments[1].type == 1);
+    assert(ApproxEqual(decoded[0].segments[1].c1x, 12.0));
+    assert(ApproxEqual(decoded[0].segments[1].c2y, 7.0));
+    assert(decoded[1].closed && ApproxEqual(decoded[1].start_x, 3.0));
+    assert(!DeserializeCurveData(L"bad", &decoded));
+    std::cout << "[PASS] TestCurveSerializationRoundTrip\n";
+}
+
 }  // namespace
 
 int main() {
@@ -141,6 +170,7 @@ int main() {
     TestInnerOuterClassification();
     TestMetadataRoundTrip();
     TestDragProjectionAndFormatting();
+    TestCurveSerializationRoundTrip();
     std::cout << "All geometry & metadata unit tests passed.\n";
     return 0;
 }

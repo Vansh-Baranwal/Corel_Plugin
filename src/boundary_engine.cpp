@@ -244,18 +244,147 @@ bool GetShapeBBoxCenter(IDispatch* shape, double* cx, double* cy) {
     return false;
 }
 
-ComPtr<IDispatch> ReadStoredBaseCurve(IDispatch* shape) {
-    if (!shape) return nullptr;
-    ComPtr<IDispatch> props = GetDispatchProp(shape, L"Properties");
-    if (!props) return nullptr;
+std::wstring EncodeVGCoreCurve(IDispatch* curve) {
+    if (!curve) return {};
+    ComPtr<IDispatch> subpaths = GetDispatchProp(curve, L"SubPaths");
+    if (!subpaths) return {};
+    const int sp_count = GetIntProp(subpaths.Get(), L"Count", 0);
+    if (sp_count <= 0) return {};
+
+    std::vector<SerializedSubpath> list;
+    list.reserve(static_cast<size_t>(sp_count));
+    for (int i = 1; i <= sp_count; ++i) {
+        Variant sp_v;
+        if (FAILED(GetIndexedProp(subpaths.Get(), L"Item", Variant::FromInt(i), &sp_v))) continue;
+        ComPtr<IDispatch> sp = sp_v.ToDispatch();
+        if (!sp) continue;
+
+        ComPtr<IDispatch> start_node = GetDispatchProp(sp.Get(), L"StartNode");
+        if (!start_node) continue;
+
+        SerializedSubpath ssp;
+        ssp.closed = GetBoolProp(sp.Get(), L"Closed", true);
+        ssp.start_x = GetDoubleProp(start_node.Get(), L"PositionX", 0.0);
+        ssp.start_y = GetDoubleProp(start_node.Get(), L"PositionY", 0.0);
+
+        ComPtr<IDispatch> segs = GetDispatchProp(sp.Get(), L"Segments");
+        const int seg_count = segs ? GetIntProp(segs.Get(), L"Count", 0) : 0;
+        for (int s = 1; s <= seg_count; ++s) {
+            Variant seg_v;
+            if (FAILED(GetIndexedProp(segs.Get(), L"Item", Variant::FromInt(s), &seg_v))) continue;
+            ComPtr<IDispatch> seg = seg_v.ToDispatch();
+            if (!seg) continue;
+            ComPtr<IDispatch> end_node = GetDispatchProp(seg.Get(), L"EndNode");
+            if (!end_node) continue;
+
+            SerializedSegment ss;
+            const int st = GetIntProp(seg.Get(), L"Type", 0);
+            ss.type = (st == 1) ? 1 : 0;
+            ss.ex = GetDoubleProp(end_node.Get(), L"PositionX", 0.0);
+            ss.ey = GetDoubleProp(end_node.Get(), L"PositionY", 0.0);
+            if (ss.type == 1) {
+                ss.c1x = GetDoubleProp(seg.Get(), L"StartingControlPointX", ss.ex);
+                ss.c1y = GetDoubleProp(seg.Get(), L"StartingControlPointY", ss.ey);
+                ss.c2x = GetDoubleProp(seg.Get(), L"EndingControlPointX", ss.ex);
+                ss.c2y = GetDoubleProp(seg.Get(), L"EndingControlPointY", ss.ey);
+            }
+            ssp.segments.push_back(ss);
+        }
+        list.push_back(std::move(ssp));
+    }
+    return list.empty() ? std::wstring() : SerializeCurveData(list);
+}
+
+ComPtr<IDispatch> DecodeVGCoreCurve(IDispatch* doc, const std::wstring& raw) {
+    if (!doc || raw.empty()) return nullptr;
+    std::vector<SerializedSubpath> list;
+    if (!DeserializeCurveData(raw, &list)) return nullptr;
+
     Variant crv_v;
-    if (FAILED(CallMethod(props.Get(), L"GetCurve", {Variant::FromString(kPropBaseCurveKey)}, &crv_v))) {
+    if (FAILED(CallMethod(doc, L"CreateCurve", {}, &crv_v)) || !crv_v.ToDispatch()) {
         return nullptr;
     }
-    return crv_v.ToDispatch();
+    ComPtr<IDispatch> curve = crv_v.ToDispatch();
+
+    for (const auto& ssp : list) {
+        Variant sp_v;
+        if (FAILED(CallMethod(
+                curve.Get(), L"CreateSubPath",
+                {Variant::FromDouble(ssp.start_x), Variant::FromDouble(ssp.start_y)}, &sp_v))) {
+            continue;
+        }
+        ComPtr<IDispatch> sp = sp_v.ToDispatch();
+        if (!sp) continue;
+
+        for (size_t idx = 0; idx < ssp.segments.size(); ++idx) {
+            const auto& seg = ssp.segments[idx];
+            const bool is_last = (idx + 1 == ssp.segments.size());
+            // When closed and final segment ends at start point, append then set Closed=true
+            // (setting Closed=true merges coincident start/end nodes in VGCore).
+            if (seg.type == 1) {
+                CallMethod(
+                    sp.Get(),
+                    L"AppendCurveSegment2",
+                    {
+                        Variant::FromDouble(seg.ex),
+                        Variant::FromDouble(seg.ey),
+                        Variant::FromDouble(seg.c1x),
+                        Variant::FromDouble(seg.c1y),
+                        Variant::FromDouble(seg.c2x),
+                        Variant::FromDouble(seg.c2y),
+                        Variant::FromBool(false),
+                    });
+            } else {
+                // Skip redundant closing line segment if Closed=true will close it cleanly
+                if (ssp.closed && is_last &&
+                    std::fabs(seg.ex - ssp.start_x) < 1e-6 &&
+                    std::fabs(seg.ey - ssp.start_y) < 1e-6) {
+                    continue;
+                }
+                CallMethod(
+                    sp.Get(),
+                    L"AppendLineSegment",
+                    {
+                        Variant::FromDouble(seg.ex),
+                        Variant::FromDouble(seg.ey),
+                        Variant::FromBool(false),
+                    });
+            }
+        }
+        if (ssp.closed) {
+            PutProp(sp.Get(), L"Closed", Variant::FromBool(true));
+        }
+    }
+    return curve;
 }
 
 }  // namespace
+
+ComPtr<IDispatch> ReadStoredBaseCurve(IDispatch* doc, IDispatch* shape) {
+    if (!doc || !shape) return nullptr;
+    ComPtr<IDispatch> props = GetDispatchProp(shape, L"Properties");
+    if (!props) return nullptr;
+
+    Variant exists_v;
+    if (SUCCEEDED(CallMethod(
+            props.Get(),
+            L"Exists",
+            {Variant::FromString(kPropBaseCurveKey), Variant::FromInt(2)},
+            &exists_v)) &&
+        exists_v.ToBool(false)) {
+        Variant str_v;
+        if (SUCCEEDED(DispatchInvoke(
+                props.Get(),
+                DISPATCH_PROPERTYGET,
+                L"Item",
+                {Variant::FromString(kPropBaseCurveKey), Variant::FromInt(2)},
+                &str_v))) {
+            ComPtr<IDispatch> decoded = DecodeVGCoreCurve(doc, str_v.ToWString());
+            if (decoded) return decoded;
+        }
+    }
+    return nullptr;
+}
 
 double AppConvertUnits(IDispatch* app, double value, int from_unit, int to_unit) {
     if (from_unit == to_unit) return value;
@@ -276,28 +405,24 @@ double AppConvertUnits(IDispatch* app, double value, int from_unit, int to_unit)
     return ConvertUnitExact(value, from_unit, to_unit);
 }
 
-bool ExtractAndClassifyBoundaries(
-    IDispatch* app,
+bool ClassifyCurveIntoBoundary(
     IDispatch* doc,
-    IDispatch* source_shape,
+    IDispatch* full_curve,
     ExtractedBoundary* out) {
-    if (!app || !doc || !source_shape || !out) return false;
+    if (!doc || !full_curve || !out) return false;
 
-    Variant full_v, outer_v, inner_v;
-    if (FAILED(CallMethod(doc, L"CreateCurve", {}, &full_v)) ||
-        FAILED(CallMethod(doc, L"CreateCurve", {}, &outer_v)) ||
+    Variant outer_v, inner_v;
+    if (FAILED(CallMethod(doc, L"CreateCurve", {}, &outer_v)) ||
         FAILED(CallMethod(doc, L"CreateCurve", {}, &inner_v))) {
         return false;
     }
 
-    out->full_curve = full_v.ToDispatch();
+    out->full_curve = ComPtr<IDispatch>(full_curve, true);
     out->outer_curve = outer_v.ToDispatch();
     out->inner_curve = inner_v.ToDispatch();
-    if (!out->full_curve || !out->outer_curve || !out->inner_curve) return false;
+    if (!out->outer_curve || !out->inner_curve) return false;
 
-    CollectShapeCurves(source_shape, out->full_curve.Get());
-
-    ComPtr<IDispatch> subpaths = GetDispatchProp(out->full_curve.Get(), L"SubPaths");
+    ComPtr<IDispatch> subpaths = GetDispatchProp(full_curve, L"SubPaths");
     if (!subpaths) return false;
 
     const int sp_count = GetIntProp(subpaths.Get(), L"Count", 0);
@@ -355,6 +480,22 @@ bool ExtractAndClassifyBoundaries(
         }
     }
     return (out->summary.outer_count + out->summary.inner_count + out->summary.open_count) > 0;
+}
+
+bool ExtractAndClassifyBoundaries(
+    IDispatch* app,
+    IDispatch* doc,
+    IDispatch* source_shape,
+    ExtractedBoundary* out) {
+    if (!app || !doc || !source_shape || !out) return false;
+
+    Variant full_v;
+    if (FAILED(CallMethod(doc, L"CreateCurve", {}, &full_v))) return false;
+    ComPtr<IDispatch> full_curve = full_v.ToDispatch();
+    if (!full_curve) return false;
+
+    CollectShapeCurves(source_shape, full_curve.Get());
+    return ClassifyCurveIntoBoundary(doc, full_curve.Get(), out);
 }
 
 ComPtr<IDispatch> BuildOffsetCurve(
@@ -528,10 +669,18 @@ bool WriteOutlineMetadata(
     if (FAILED(hr)) return false;
 
     if (base_curve_or_null) {
-        CallMethod(
-            props.Get(),
-            L"SetCurve",
-            {Variant::FromString(kPropBaseCurveKey), Variant::FromDispatch(base_curve_or_null)});
+        const std::wstring encoded_crv = EncodeVGCoreCurve(base_curve_or_null);
+        if (!encoded_crv.empty()) {
+            DispatchInvoke(
+                props.Get(),
+                DISPATCH_PROPERTYPUT,
+                L"Item",
+                {
+                    Variant::FromString(kPropBaseCurveKey),
+                    Variant::FromInt(2),
+                    Variant::FromString(encoded_crv),
+                });
+        }
     }
     return true;
 }
@@ -677,7 +826,7 @@ ComPtr<IDispatch> ComputePreviewCurveFromMetadata(
     double new_distance_user_units) {
     if (!app || !doc || !outline_shape) return nullptr;
 
-    ComPtr<IDispatch> base_curve = ReadStoredBaseCurve(outline_shape);
+    ComPtr<IDispatch> base_curve = ReadStoredBaseCurve(doc, outline_shape);
     if (!base_curve) return nullptr;
 
     // If the user moved the outline shape since creation/last update, align base_curve delta
@@ -686,81 +835,20 @@ ComPtr<IDispatch> ComputePreviewCurveFromMetadata(
         const double dx = now_cx - meta.current_center_x;
         const double dy = now_cy - meta.current_center_y;
         if (std::fabs(dx) > 1e-6 || std::fabs(dy) > 1e-6) {
-            Variant copy_v;
-            if (SUCCEEDED(CallMethod(base_curve.Get(), L"GetCopy", {}, &copy_v)) && copy_v.ToDispatch()) {
-                base_curve = copy_v.ToDispatch();
-                ComPtr<IDispatch> sps = GetDispatchProp(base_curve.Get(), L"SubPaths");
-                const int cnt = sps ? GetIntProp(sps.Get(), L"Count", 0) : 0;
-                for (int i = 1; i <= cnt; ++i) {
-                    Variant sp_v;
-                    if (SUCCEEDED(GetIndexedProp(sps.Get(), L"Item", Variant::FromInt(i), &sp_v)) &&
-                        sp_v.ToDispatch()) {
-                        CallMethod(sp_v.ToDispatch().Get(), L"Move", {Variant::FromDouble(dx), Variant::FromDouble(dy)});
-                    }
+            ComPtr<IDispatch> sps = GetDispatchProp(base_curve.Get(), L"SubPaths");
+            const int cnt = sps ? GetIntProp(sps.Get(), L"Count", 0) : 0;
+            for (int i = 1; i <= cnt; ++i) {
+                Variant sp_v;
+                if (SUCCEEDED(GetIndexedProp(sps.Get(), L"Item", Variant::FromInt(i), &sp_v)) &&
+                    sp_v.ToDispatch()) {
+                    CallMethod(sp_v.ToDispatch().Get(), L"Move", {Variant::FromDouble(dx), Variant::FromDouble(dy)});
                 }
             }
         }
     }
 
-    // Classify subpaths on base_curve
-    ComPtr<IDispatch> subpaths = GetDispatchProp(base_curve.Get(), L"SubPaths");
-    if (!subpaths) return nullptr;
-    const int sp_count = GetIntProp(subpaths.Get(), L"Count", 0);
-    if (sp_count <= 0) return nullptr;
-
     ExtractedBoundary extracted;
-    Variant outer_v, inner_v;
-    if (FAILED(CallMethod(doc, L"CreateCurve", {}, &outer_v)) ||
-        FAILED(CallMethod(doc, L"CreateCurve", {}, &inner_v))) {
-        return nullptr;
-    }
-    extracted.full_curve = base_curve;
-    extracted.outer_curve = outer_v.ToDispatch();
-    extracted.inner_curve = inner_v.ToDispatch();
-
-    std::vector<ComPtr<IDispatch>> sp_objs;
-    std::vector<SubpathBounds> bounds;
-    for (int i = 1; i <= sp_count; ++i) {
-        Variant sp_v;
-        if (FAILED(GetIndexedProp(subpaths.Get(), L"Item", Variant::FromInt(i), &sp_v))) continue;
-        ComPtr<IDispatch> sp = sp_v.ToDispatch();
-        if (!sp) continue;
-        SubpathBounds b;
-        if (GetSubpathBoundingBox(sp.Get(), &b)) {
-            sp_objs.push_back(sp);
-            bounds.push_back(b);
-        }
-    }
-
-    auto roles = ClassifySubpathNesting(bounds, [&](size_t outer_idx, size_t inner_idx) -> bool {
-        IDispatch* outer_sp = sp_objs[outer_idx].Get();
-        IDispatch* inner_sp = sp_objs[inner_idx].Get();
-        for (double t : {0.5, 0.15, 0.85}) {
-            double px = 0.0, py = 0.0;
-            if (GetSubpathSamplePoint(inner_sp, t, &px, &py) &&
-                IsSubpathPointInside(outer_sp, px, py)) {
-                return true;
-            }
-        }
-        return false;
-    });
-
-    for (size_t i = 0; i < sp_objs.size(); ++i) {
-        Variant copy_v;
-        if (FAILED(CallMethod(sp_objs[i].Get(), L"GetCopy", {}, &copy_v))) continue;
-        ComPtr<IDispatch> sp_copy = copy_v.ToDispatch();
-        if (!sp_copy) continue;
-        if (!bounds[i].closed) {
-            ++extracted.summary.open_count;
-            CallMethod(extracted.outer_curve.Get(), L"AppendCurve", {Variant::FromDispatch(sp_copy.Get())});
-        } else if (roles[i] == BoundaryRole::Outer) {
-            ++extracted.summary.outer_count;
-            CallMethod(extracted.outer_curve.Get(), L"AppendCurve", {Variant::FromDispatch(sp_copy.Get())});
-        } else {
-            ++extracted.summary.inner_count;
-            CallMethod(extracted.inner_curve.Get(), L"AppendCurve", {Variant::FromDispatch(sp_copy.Get())});
-        }
-    }
+    if (!ClassifyCurveIntoBoundary(doc, base_curve.Get(), &extracted)) return nullptr;
 
     OutlineParams p;
     p.distance = new_distance_user_units;
@@ -789,7 +877,7 @@ bool UpdateOutlineShapeOffset(
     CallMethod(doc, L"BeginCommandGroup", {Variant::FromString(L"Adjust Shape Outline")});
 
     // Preserve translation of base_curve if shape was moved
-    ComPtr<IDispatch> base_curve = ReadStoredBaseCurve(outline_shape);
+    ComPtr<IDispatch> base_curve = ReadStoredBaseCurve(doc, outline_shape);
     double now_cx = 0.0, now_cy = 0.0;
     if (base_curve && GetShapeBBoxCenter(outline_shape, &now_cx, &now_cy)) {
         const double dx = now_cx - old_meta.current_center_x;

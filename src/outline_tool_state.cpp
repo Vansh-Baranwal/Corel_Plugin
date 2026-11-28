@@ -470,85 +470,32 @@ HRESULT __stdcall OutlineToolState::OnLButtonDown(IDispatch* pt) {
         // Cache classified base curves once on drag start so OnMouseMove is O(1) contour
         drag_has_cached_extracted_ = false;
         if (doc_ && handles_[static_cast<size_t>(hit)].shape) {
-            ComPtr<IDispatch> props = GetDispatchProp(handles_[static_cast<size_t>(hit)].shape.Get(), L"Properties");
-            Variant crv_v;
-            if (props && SUCCEEDED(CallMethod(props.Get(), L"GetCurve", {Variant::FromString(kPropBaseCurveKey)}, &crv_v)) &&
-                crv_v.ToDispatch()) {
-                // Use ComputePreviewCurveFromMetadata on first drag frame if moved; cache extracted for static case
-                ComPtr<IDispatch> base = crv_v.ToDispatch();
-                ComPtr<IDispatch> doc = doc_;
-                double cx = 0, cy = 0;
+            ComPtr<IDispatch> base =
+                ReadStoredBaseCurve(doc_.Get(), handles_[static_cast<size_t>(hit)].shape.Get());
+            if (base) {
                 const auto& m = handles_[static_cast<size_t>(hit)].meta;
                 double x1 = 0, y1 = 0, x2 = 0, y2 = 0;
                 if (SUCCEEDED(CallMethod(
                         handles_[static_cast<size_t>(hit)].shape.Get(),
                         L"GetBoundingBox",
                         {Variant::ByRefDouble(&x1), Variant::ByRefDouble(&y1), Variant::ByRefDouble(&x2), Variant::ByRefDouble(&y2), Variant::FromBool(false)}))) {
-                    cx = 0.5 * (x1 + x2);
-                    cy = 0.5 * (y1 + y2);
-                    if (std::fabs(cx - m.current_center_x) <= 1e-6 && std::fabs(cy - m.current_center_y) <= 1e-6) {
-                        // Fast path: shape has not moved; classify once right here
-                        ExtractedBoundary ex;
-                        Variant outer_v, inner_v;
-                        if (SUCCEEDED(CallMethod(doc.Get(), L"CreateCurve", {}, &outer_v)) &&
-                            SUCCEEDED(CallMethod(doc.Get(), L"CreateCurve", {}, &inner_v))) {
-                            ex.full_curve = base;
-                            ex.outer_curve = outer_v.ToDispatch();
-                            ex.inner_curve = inner_v.ToDispatch();
-                            ComPtr<IDispatch> sps = GetDispatchProp(base.Get(), L"SubPaths");
-                            const int spc = sps ? GetIntProp(sps.Get(), L"Count", 0) : 0;
-                            if (spc > 0) {
-                                std::vector<ComPtr<IDispatch>> sp_objs;
-                                std::vector<SubpathBounds> bnds;
-                                for (int i = 1; i <= spc; ++i) {
-                                    Variant sp_v;
-                                    if (SUCCEEDED(GetIndexedProp(sps.Get(), L"Item", Variant::FromInt(i), &sp_v)) && sp_v.ToDispatch()) {
-                                        ComPtr<IDispatch> sp = sp_v.ToDispatch();
-                                        SubpathBounds sb;
-                                        double bx1 = 0, by1 = 0, bx2 = 0, by2 = 0;
-                                        if (SUCCEEDED(CallMethod(sp.Get(), L"GetBoundingBox", {Variant::ByRefDouble(&bx1), Variant::ByRefDouble(&by1), Variant::ByRefDouble(&bx2), Variant::ByRefDouble(&by2)}))) {
-                                            sb.left = std::min(bx1, bx2);
-                                            sb.right = std::max(bx1, bx2);
-                                            sb.bottom = std::min(by1, by2);
-                                            sb.top = std::max(by1, by2);
-                                            sb.closed = GetBoolProp(sp.Get(), L"Closed", true);
-                                            sb.abs_area = std::fabs(GetDoubleProp(sp.Get(), L"Area", 0.0));
-                                            sp_objs.push_back(sp);
-                                            bnds.push_back(sb);
-                                        }
-                                    }
-                                }
-                                auto roles = ClassifySubpathNesting(bnds, [&](size_t oi, size_t ii) -> bool {
-                                    for (double t : {0.5, 0.15, 0.85}) {
-                                        double px = 0, py = 0;
-                                        if (SUCCEEDED(CallMethod(sp_objs[ii].Get(), L"GetPointPositionAt", {Variant::ByRefDouble(&px), Variant::ByRefDouble(&py), Variant::FromDouble(t), Variant::FromInt(cdrRelativeSegmentOffset)}))) {
-                                            Variant iv;
-                                            if (SUCCEEDED(CallMethod(sp_objs[oi].Get(), L"IsPointInside", {Variant::FromDouble(px), Variant::FromDouble(py)}, &iv)) && iv.ToBool(false)) {
-                                                return true;
-                                            }
-                                        }
-                                    }
-                                    return false;
-                                });
-                                for (size_t i = 0; i < sp_objs.size(); ++i) {
-                                    Variant copy_v;
-                                    if (FAILED(CallMethod(sp_objs[i].Get(), L"GetCopy", {}, &copy_v)) || !copy_v.ToDispatch()) continue;
-                                    if (!bnds[i].closed) {
-                                        ++ex.summary.open_count;
-                                        CallMethod(ex.outer_curve.Get(), L"AppendCurve", {Variant::FromDispatch(copy_v.ToDispatch().Get())});
-                                    } else if (roles[i] == BoundaryRole::Outer) {
-                                        ++ex.summary.outer_count;
-                                        CallMethod(ex.outer_curve.Get(), L"AppendCurve", {Variant::FromDispatch(copy_v.ToDispatch().Get())});
-                                    } else {
-                                        ++ex.summary.inner_count;
-                                        CallMethod(ex.inner_curve.Get(), L"AppendCurve", {Variant::FromDispatch(copy_v.ToDispatch().Get())});
-                                    }
-                                }
-                                drag_cached_extracted_ = std::move(ex);
-                                drag_has_cached_extracted_ = true;
+                    const double cx = 0.5 * (x1 + x2);
+                    const double cy = 0.5 * (y1 + y2);
+                    const double dx = cx - m.current_center_x;
+                    const double dy = cy - m.current_center_y;
+                    if (std::fabs(dx) > 1e-6 || std::fabs(dy) > 1e-6) {
+                        ComPtr<IDispatch> sps = GetDispatchProp(base.Get(), L"SubPaths");
+                        const int cnt = sps ? GetIntProp(sps.Get(), L"Count", 0) : 0;
+                        for (int i = 1; i <= cnt; ++i) {
+                            Variant sp_v;
+                            if (SUCCEEDED(GetIndexedProp(sps.Get(), L"Item", Variant::FromInt(i), &sp_v)) &&
+                                sp_v.ToDispatch()) {
+                                CallMethod(sp_v.ToDispatch().Get(), L"Move", {Variant::FromDouble(dx), Variant::FromDouble(dy)});
                             }
                         }
                     }
+                    drag_has_cached_extracted_ =
+                        ClassifyCurveIntoBoundary(doc_.Get(), base.Get(), &drag_cached_extracted_);
                 }
             }
         }

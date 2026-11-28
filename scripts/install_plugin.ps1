@@ -14,6 +14,10 @@ if (-not $Uninstall) {
     }
 }
 
+$isAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole(
+    [Security.Principal.WindowsBuiltInRole]::Administrator
+)
+
 $targets = @()
 $bases = @(
     "C:\Program Files\Corel",
@@ -40,6 +44,15 @@ foreach ($b in $bases) {
 if ($targets.Count -eq 0) {
     Write-Warning "No CorelDRAW installation directories found."
     exit 0
+}
+
+if (-not $isAdmin) {
+    Write-Host "Administrator privileges are required to copy into C:\Program Files\Corel\...\Draw\Plugins64."
+    foreach ($t in $targets) {
+        Write-Host "  Target [$($t.Arch)]: $($t.Src) -> $($t.Dir)\ShapeOutlinePlugin.cpg"
+    }
+    Write-Host "Re-run this script in an elevated PowerShell prompt as Administrator."
+    exit 2
 }
 
 foreach ($t in $targets) {

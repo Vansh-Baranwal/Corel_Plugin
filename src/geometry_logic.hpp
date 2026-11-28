@@ -197,6 +197,99 @@ inline double ComputeSignedNormalProjection(
     return (curr_x - start_x) * nx + (curr_y - start_y) * ny;
 }
 
+struct SerializedSegment {
+    int type = 0;  // 0 = line, 1 = curve
+    double ex = 0.0;
+    double ey = 0.0;
+    double c1x = 0.0;
+    double c1y = 0.0;
+    double c2x = 0.0;
+    double c2y = 0.0;
+};
+
+struct SerializedSubpath {
+    bool closed = true;
+    double start_x = 0.0;
+    double start_y = 0.0;
+    std::vector<SerializedSegment> segments;
+};
+
+inline std::wstring SerializeCurveData(const std::vector<SerializedSubpath>& subpaths) {
+    std::wostringstream oss;
+    oss.precision(10);
+    oss << subpaths.size();
+    for (const auto& sp : subpaths) {
+        oss << L';' << (sp.closed ? 1 : 0) << L',' << sp.start_x << L',' << sp.start_y << L','
+            << sp.segments.size();
+        for (const auto& seg : sp.segments) {
+            oss << L'|' << seg.type << L',' << seg.ex << L',' << seg.ey;
+            if (seg.type == 1) {
+                oss << L',' << seg.c1x << L',' << seg.c1y << L',' << seg.c2x << L',' << seg.c2y;
+            }
+        }
+    }
+    return oss.str();
+}
+
+inline bool DeserializeCurveData(const std::wstring& raw, std::vector<SerializedSubpath>* out) {
+    if (!out || raw.empty()) return false;
+    out->clear();
+    std::wstringstream ss(raw);
+    std::wstring count_tok;
+    if (!std::getline(ss, count_tok, L';')) return false;
+    try {
+        const size_t sp_count = static_cast<size_t>(std::stoul(count_tok));
+        std::wstring sp_tok;
+        while (std::getline(ss, sp_tok, L';')) {
+            if (sp_tok.empty()) continue;
+            std::wstringstream sps(sp_tok);
+            std::wstring hdr;
+            if (!std::getline(sps, hdr, L'|')) return false;
+
+            std::vector<std::wstring> hparts;
+            std::wstringstream hs(hdr);
+            std::wstring h;
+            while (std::getline(hs, h, L',')) hparts.push_back(h);
+            if (hparts.size() < 4) return false;
+
+            SerializedSubpath sp;
+            sp.closed = (std::stoi(hparts[0]) != 0);
+            sp.start_x = std::stod(hparts[1]);
+            sp.start_y = std::stod(hparts[2]);
+            const size_t seg_count = static_cast<size_t>(std::stoul(hparts[3]));
+            sp.segments.reserve(seg_count);
+
+            std::wstring seg_tok;
+            while (std::getline(sps, seg_tok, L'|')) {
+                if (seg_tok.empty()) continue;
+                std::vector<std::wstring> p;
+                std::wstringstream segs(seg_tok);
+                std::wstring v;
+                while (std::getline(segs, v, L',')) p.push_back(v);
+                if (p.size() < 3) return false;
+
+                SerializedSegment seg;
+                seg.type = std::stoi(p[0]);
+                seg.ex = std::stod(p[1]);
+                seg.ey = std::stod(p[2]);
+                if (seg.type == 1) {
+                    if (p.size() < 7) return false;
+                    seg.c1x = std::stod(p[3]);
+                    seg.c1y = std::stod(p[4]);
+                    seg.c2x = std::stod(p[5]);
+                    seg.c2y = std::stod(p[6]);
+                }
+                sp.segments.push_back(seg);
+            }
+            out->push_back(std::move(sp));
+        }
+        return out->size() == sp_count && !out->empty();
+    } catch (...) {
+        out->clear();
+        return false;
+    }
+}
+
 /** Formats live drag readout e.g. "Move: +1.50 mm  |  Offset: 4.50 mm". */
 inline std::wstring FormatDragDistanceText(
     double delta_user_units,
