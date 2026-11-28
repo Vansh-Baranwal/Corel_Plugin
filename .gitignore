@@ -1,1 +1,22 @@
+# Reports & local notes
 /coreldraw_outline_plugin_report.md
+
+# Build & compiled artifacts
+build/
+dist/
+*.obj
+*.exe
+*.lib
+*.exp
+*.pdb
+*.ilk
+*.idb
+*.cpg
+
+# IDE / OS
+.vs/
+.vscode/
+*.user
+*.suo
+Thumbs.db
+Desktop.ini
