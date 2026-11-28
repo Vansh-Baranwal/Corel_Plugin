@@ -60,9 +60,12 @@ public:
         return *this;
     }
 
-    void Reset(T* p = nullptr) noexcept {
+    void Reset(T* p = nullptr, bool add_ref = false) noexcept {
         T* old = ptr_;
         ptr_ = p;
+        if (ptr_ && add_ref) {
+            ptr_->AddRef();
+        }
         if (old) {
             old->Release();
         }
