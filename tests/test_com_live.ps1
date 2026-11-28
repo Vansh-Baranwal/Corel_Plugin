@@ -85,5 +85,6 @@ try {
     $doc.Close()
     Write-Host "=== ALL LIVE CORELDRAW COM CHECKS PASSED ==="
 } finally {
-    $app.Optimization = $wasOptimization
+    try { $app.Optimization = $wasOptimization } catch {}
+    try { $app.Quit() } catch {}
 }

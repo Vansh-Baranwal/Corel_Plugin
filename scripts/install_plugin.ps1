@@ -1,5 +1,6 @@
 param(
-    [switch]$Uninstall
+    [switch]$Uninstall,
+    [switch]$ForceCloseCorel
 )
 
 $ErrorActionPreference = "Stop"
@@ -48,11 +49,33 @@ if ($targets.Count -eq 0) {
 
 if (-not $isAdmin) {
     Write-Host "Administrator privileges are required to copy into C:\Program Files\Corel\...\Draw\Plugins64."
-    foreach ($t in $targets) {
+    $runningCorel = Get-Process "CorelDRW" -ErrorAction SilentlyContinue
+if ($runningCorel) {
+    if ($ForceCloseCorel) {
+        $runningCorel | Stop-Process -Force
+        Start-Sleep -Seconds 1
+    } else {
+        Write-Warning "CorelDRW.exe is currently running ($($runningCorel.Count) process(es)) and may lock ShapeOutlinePlugin.cpg."
+        Write-Warning "Close CorelDRAW (or re-run with -ForceCloseCorel) if Copy-Item reports a file lock."
+    }
+}
+
+foreach ($t in $targets) {
         Write-Host "  Target [$($t.Arch)]: $($t.Src) -> $($t.Dir)\ShapeOutlinePlugin.cpg"
     }
     Write-Host "Re-run this script in an elevated PowerShell prompt as Administrator."
     exit 2
+}
+
+$runningCorel = Get-Process "CorelDRW" -ErrorAction SilentlyContinue
+if ($runningCorel) {
+    if ($ForceCloseCorel) {
+        $runningCorel | Stop-Process -Force
+        Start-Sleep -Seconds 1
+    } else {
+        Write-Warning "CorelDRW.exe is currently running ($($runningCorel.Count) process(es)) and may lock ShapeOutlinePlugin.cpg."
+        Write-Warning "Close CorelDRAW (or re-run with -ForceCloseCorel) if Copy-Item reports a file lock."
+    }
 }
 
 foreach ($t in $targets) {

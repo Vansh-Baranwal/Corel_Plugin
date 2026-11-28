@@ -14,7 +14,7 @@ if not exist dist\x64 mkdir dist\x64
 if not exist dist\x86 mkdir dist\x86
 
 set "SRCS=src\plugin_main.cpp src\outline_tool_state.cpp src\boundary_engine.cpp src\outline_dialog.cpp"
-set "LIBS=ole32.lib oleaut32.lib user32.lib gdi32.lib comctl32.lib"
+set "LIBS=ole32.lib oleaut32.lib user32.lib gdi32.lib gdiplus.lib comctl32.lib"
 set "CFLAGS=/nologo /std:c++17 /O2 /W4 /EHsc /MT /DUNICODE /D_UNICODE"
 
 echo === Building x64 CPG plugin ===

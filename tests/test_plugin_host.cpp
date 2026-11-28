@@ -64,13 +64,21 @@ int main() {
             hr = plugin->StartSession();
             assert(SUCCEEDED(hr));
 
-            // Verify plugin registered its command & tool state
-            std::cout << "[PASS] Live CorelDRAW OnLoad + StartSession succeeded\n";
+            // Verify plugin registered its command, dedicated toolbar, and tool state
+            ComPtr<IDispatch> bars = GetDispatchProp(app.Get(), L"CommandBars");
+            assert(bars);
+            Variant bar_v;
+            HRESULT bar_hr = GetIndexedProp(bars.Get(), L"Item", Variant::FromString(kPluginCommandCaption), &bar_v);
+            assert(SUCCEEDED(bar_hr) && bar_v.ToDispatch());
+            ComPtr<IDispatch> ctrls = GetDispatchProp(bar_v.ToDispatch().Get(), L"Controls");
+            assert(ctrls && GetIntProp(ctrls.Get(), L"Count", 0) >= 1);
+            std::cout << "[PASS] Live CorelDRAW OnLoad + StartSession + Shape Outline toolbar verified\n";
 
             hr = plugin->StopSession();
             assert(SUCCEEDED(hr));
             hr = plugin->OnUnload();
             assert(SUCCEEDED(hr));
+            CallMethod(app.Get(), L"Quit");
             std::cout << "[PASS] Live CorelDRAW StopSession + OnUnload succeeded\n";
         } else {
             std::cout << "[SKIP] CorelDRAW local COM server could not be started (hr=0x"

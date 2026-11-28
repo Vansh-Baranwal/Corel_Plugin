@@ -1,5 +1,11 @@
 #include <atomic>
+#include <cmath>
 #include <cstring>
+#include <string>
+#include <vector>
+
+#include <objidl.h>
+#include <gdiplus.h>
 
 #include "boundary_engine.hpp"
 #include "com_utils.hpp"
@@ -189,26 +195,78 @@ public:
     }
 
 private:
-    void EnsureToolbarButton() {
-        ComPtr<IDispatch> bars = GetDispatchProp(app_.Get(), L"CommandBars");
-        if (!bars) return;
-        Variant bar_v;
-        if (FAILED(GetIndexedProp(bars.Get(), L"Item", Variant::FromString(L"Standard"), &bar_v))) {
-            return;
+    std::wstring EnsureIconFile() {
+        wchar_t temp_dir[MAX_PATH]{};
+        DWORD len = GetTempPathW(MAX_PATH, temp_dir);
+        if (len == 0 || len >= MAX_PATH) return {};
+        std::wstring path = std::wstring(temp_dir) + L"CorelShapeOutlineIcon.png";
+
+        // Build a 32x32 32-bit ARGB icon: dark inner ring + blue outer outline + drag handle
+        constexpr int W = 32;
+        constexpr int H = 32;
+        std::vector<uint32_t> px(W * H, 0x00000000u);
+        auto put = [&](int x, int y, uint32_t argb) {
+            if (x < 0 || x >= W || y < 0 || y >= H) return;
+            px[static_cast<size_t>(y * W + x)] = argb;
+        };
+
+        const double cx = 14.5, cy = 15.5;
+        for (int y = 0; y < H; ++y) {
+            for (int x = 0; x < W; ++x) {
+                const double d = std::hypot(x - cx, y - cy);
+                if (d >= 5.0 && d <= 7.6) {
+                    put(x, y, 0xFF333333u);  // inner shape
+                }
+                if (d >= 10.5 && d <= 13.2) {
+                    put(x, y, 0xFF0078D7u);  // outer outline
+                }
+            }
         }
-        ComPtr<IDispatch> std_bar = bar_v.ToDispatch();
-        if (!std_bar) return;
-        ComPtr<IDispatch> controls = GetDispatchProp(std_bar.Get(), L"Controls");
+        for (int y = 12; y <= 19; ++y) {
+            for (int x = 24; x <= 31; ++x) {
+                const bool border = (x == 24 || x == 31 || y == 12 || y == 19);
+                put(x, y, border ? 0xFFFFFFFFu : 0xFF0078D7u);  // drag handle dot
+            }
+        }
+
+        Gdiplus::GdiplusStartupInput gdip_in;
+        ULONG_PTR gdip_token = 0;
+        if (Gdiplus::GdiplusStartup(&gdip_token, &gdip_in, nullptr) != Gdiplus::Ok) {
+            return {};
+        }
+
+        {
+            Gdiplus::Bitmap bmp(
+                W, H, W * 4, PixelFormat32bppARGB, reinterpret_cast<BYTE*>(px.data()));
+            // Built-in PNG encoder CLSID: {557CF406-1A04-11D3-9A73-0000F81EF32E}
+            static constexpr CLSID kPngClsid = {
+                0x557CF406, 0x1A04, 0x11D3, {0x9A, 0x73, 0x00, 0x00, 0xF8, 0x1E, 0xF3, 0x2E}};
+            bmp.Save(path.c_str(), &kPngClsid, nullptr);
+        }
+
+        Gdiplus::GdiplusShutdown(gdip_token);
+        return path;
+    }
+
+    void AddButtonToBar(IDispatch* bar, const std::wstring& icon_path) {
+        if (!bar) return;
+        ComPtr<IDispatch> controls = GetDispatchProp(bar, L"Controls");
         if (!controls) return;
 
-        // Avoid duplicate button across restarts if workspace persisted it
         const int count = GetIntProp(controls.Get(), L"Count", 0);
         for (int i = 1; i <= count; ++i) {
             Variant ctrl_v;
             if (SUCCEEDED(GetIndexedProp(controls.Get(), L"Item", Variant::FromInt(i), &ctrl_v)) &&
                 ctrl_v.ToDispatch()) {
-                const std::wstring tag = GetStringProp(ctrl_v.ToDispatch().Get(), L"Tag");
-                if (tag == kPluginCommandId) {
+                IDispatch* c = ctrl_v.ToDispatch().Get();
+                const std::wstring cap = GetStringProp(c, L"Caption");
+                const std::wstring desc = GetStringProp(c, L"DescriptionText");
+                if (cap == kPluginCommandCaption || desc == kPluginCommandId) {
+                    if (!icon_path.empty()) {
+                        if (FAILED(CallMethod(c, L"SetIcon2", {Variant::FromString(icon_path)}))) {
+                            CallMethod(c, L"SetCustomIcon", {Variant::FromString(icon_path)});
+                        }
+                    }
                     return;
                 }
             }
@@ -222,14 +280,60 @@ private:
                     Variant::FromString(kCmdCategoryPlugins),
                     Variant::FromString(kPluginCommandId),
                     Variant::FromInt(0),
-                    Variant::FromBool(true),  // Temporary button so workspace isn't dirtied permanently
+                    Variant::FromBool(true),
                 },
                 &btn_v)) &&
             btn_v.ToDispatch()) {
             ComPtr<IDispatch> btn = btn_v.ToDispatch();
-            PutProp(btn.Get(), L"Tag", Variant::FromString(kPluginCommandId));
             PutProp(btn.Get(), L"Caption", Variant::FromString(kPluginCommandCaption));
             PutProp(btn.Get(), L"ToolTipText", Variant::FromString(kPluginCommandTooltip));
+            PutProp(btn.Get(), L"DescriptionText", Variant::FromString(kPluginCommandId));
+            PutProp(btn.Get(), L"Visible", Variant::FromBool(true));
+            if (!icon_path.empty()) {
+                if (FAILED(CallMethod(btn.Get(), L"SetIcon2", {Variant::FromString(icon_path)}))) {
+                    CallMethod(btn.Get(), L"SetCustomIcon", {Variant::FromString(icon_path)});
+                }
+            }
+        }
+    }
+
+    void EnsureToolbarButton() {
+        ComPtr<IDispatch> bars = GetDispatchProp(app_.Get(), L"CommandBars");
+        if (!bars) return;
+        const std::wstring icon_path = EnsureIconFile();
+
+        // 1. Place button on the docked Standard toolbar (with PNG icon) for clean one-click access
+        Variant sbar_v;
+        if (SUCCEEDED(GetIndexedProp(bars.Get(), L"Item", Variant::FromString(L"Standard"), &sbar_v)) &&
+            sbar_v.ToDispatch()) {
+            AddButtonToBar(sbar_v.ToDispatch().Get(), icon_path);
+        }
+
+        // 2. Register optional "Shape Outline" toolbar in Window -> Toolbars (hidden by default so
+        // it never floats over the Welcome Screen on startup)
+        ComPtr<IDispatch> dedicated_bar;
+        Variant dbar_v;
+        if (SUCCEEDED(GetIndexedProp(
+                bars.Get(), L"Item", Variant::FromString(kPluginCommandCaption), &dbar_v))) {
+            dedicated_bar = dbar_v.ToDispatch();
+        }
+        if (!dedicated_bar) {
+            Variant added_v;
+            if (SUCCEEDED(CallMethod(
+                    bars.Get(),
+                    L"Add",
+                    {
+                        Variant::FromString(kPluginCommandCaption),
+                        Variant::FromInt(1),  // cuiBarTop
+                        Variant::FromBool(true),
+                    },
+                    &added_v))) {
+                dedicated_bar = added_v.ToDispatch();
+            }
+        }
+        if (dedicated_bar) {
+            AddButtonToBar(dedicated_bar.Get(), icon_path);
+            PutProp(dedicated_bar.Get(), L"Visible", Variant::FromBool(false));
         }
     }
 
