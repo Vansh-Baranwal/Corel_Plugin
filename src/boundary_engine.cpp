@@ -1,0 +1,828 @@
+#include "boundary_engine.hpp"
+
+#include <cmath>
+
+#include "vgcore_ids.hpp"
+
+namespace corel_outline {
+namespace {
+
+/** RAII guard that restores Application.Optimization and EventsEnabled on scope exit. */
+class OptimizationGuard {
+public:
+    explicit OptimizationGuard(IDispatch* app) : app_(app, true) {
+        if (!app_) return;
+        was_opt_ = GetBoolProp(app_.Get(), L"Optimization", false);
+        was_events_ = GetBoolProp(app_.Get(), L"EventsEnabled", true);
+        PutProp(app_.Get(), L"Optimization", Variant::FromBool(true));
+        PutProp(app_.Get(), L"EventsEnabled", Variant::FromBool(false));
+    }
+    ~OptimizationGuard() {
+        if (!app_) return;
+        PutProp(app_.Get(), L"EventsEnabled", Variant::FromBool(was_events_));
+        PutProp(app_.Get(), L"Optimization", Variant::FromBool(was_opt_));
+    }
+
+private:
+    ComPtr<IDispatch> app_;
+    bool was_opt_ = false;
+    bool was_events_ = true;
+};
+
+int MapCornerType(CornerChoice c) {
+    switch (c) {
+    case CornerChoice::Round:
+        return cdrContourCornerRound;
+    case CornerChoice::Miter:
+        return cdrContourCornerMiteredBevel;
+    case CornerChoice::Bevel:
+        return cdrContourCornerBevel;
+    }
+    return cdrContourCornerRound;
+}
+
+/** Recursively gathers curves from a Shape (including Groups) into `target_curve`. */
+void CollectShapeCurves(IDispatch* shape, IDispatch* target_curve) {
+    if (!shape || !target_curve) return;
+    const int type = GetIntProp(shape, L"Type", cdrNoShape);
+    if (type == cdrGroupShape) {
+        ComPtr<IDispatch> children = GetDispatchProp(shape, L"Shapes");
+        if (!children) return;
+        const int count = GetIntProp(children.Get(), L"Count", 0);
+        for (int i = 1; i <= count; ++i) {
+            Variant item_v;
+            if (SUCCEEDED(GetIndexedProp(children.Get(), L"Item", Variant::FromInt(i), &item_v))) {
+                ComPtr<IDispatch> child = item_v.ToDispatch();
+                CollectShapeCurves(child.Get(), target_curve);
+            }
+        }
+        return;
+    }
+
+    // Prefer DisplayCurve (non-destructive for Rectangles, Ellipses, Polygons, Text, Effects)
+    ComPtr<IDispatch> crv = GetDispatchProp(shape, L"DisplayCurve");
+    if (!crv) {
+        crv = GetDispatchProp(shape, L"Curve");
+    }
+    if (crv) {
+        CallMethod(target_curve, L"AppendCurve", {Variant::FromDispatch(crv.Get())});
+    }
+}
+
+bool GetSubpathBoundingBox(IDispatch* sp, SubpathBounds* out) {
+    if (!sp || !out) return false;
+    double x1 = 0.0, y1 = 0.0, x2 = 0.0, y2 = 0.0;
+    Variant res;
+    HRESULT hr = CallMethod(
+        sp,
+        L"GetBoundingBox",
+        {
+            Variant::ByRefDouble(&x1),
+            Variant::ByRefDouble(&y1),
+            Variant::ByRefDouble(&x2),
+            Variant::ByRefDouble(&y2),
+        },
+        &res);
+    if (FAILED(hr)) return false;
+    out->left = std::min(x1, x2);
+    out->right = std::max(x1, x2);
+    out->bottom = std::min(y1, y2);
+    out->top = std::max(y1, y2);
+    out->closed = GetBoolProp(sp, L"Closed", true);
+    out->abs_area = std::fabs(GetDoubleProp(sp, L"Area", 0.0));
+    return true;
+}
+
+bool GetSubpathSamplePoint(IDispatch* sp, double rel_offset, double* out_x, double* out_y) {
+    if (!sp || !out_x || !out_y) return false;
+    double px = 0.0, py = 0.0;
+    HRESULT hr = CallMethod(
+        sp,
+        L"GetPointPositionAt",
+        {
+            Variant::ByRefDouble(&px),
+            Variant::ByRefDouble(&py),
+            Variant::FromDouble(rel_offset),
+            Variant::FromInt(cdrRelativeSegmentOffset),
+        });
+    if (FAILED(hr)) return false;
+    *out_x = px;
+    *out_y = py;
+    return true;
+}
+
+bool IsSubpathPointInside(IDispatch* outer_sp, double x, double y) {
+    if (!outer_sp) return false;
+    Variant res;
+    HRESULT hr = CallMethod(
+        outer_sp,
+        L"IsPointInside",
+        {Variant::FromDouble(x), Variant::FromDouble(y)},
+        &res);
+    return SUCCEEDED(hr) && res.ToBool(false);
+}
+
+ComPtr<IDispatch> RunContourOnCurve(
+    IDispatch* app,
+    IDispatch* doc,
+    IDispatch* curve,
+    double offset_doc_units,
+    int direction,
+    int corner_type) {
+    if (!curve) return nullptr;
+    if (offset_doc_units <= 1e-9) {
+        Variant copy_v;
+        if (SUCCEEDED(CallMethod(curve, L"GetCopy", {}, &copy_v))) {
+            return copy_v.ToDispatch();
+        }
+        return nullptr;
+    }
+
+    // Primary path: IVGCurve.Contour (CorelDRAW X6/X7+ through latest)
+    Variant contour_v;
+    HRESULT hr = CallMethod(
+        curve,
+        L"Contour",
+        {
+            Variant::FromDouble(offset_doc_units),
+            Variant::FromInt(direction),
+            Variant::FromInt(cdrContourRoundCap),
+            Variant::FromInt(corner_type),
+            Variant::FromDouble(15.0),
+        },
+        &contour_v);
+    if (SUCCEEDED(hr)) {
+        ComPtr<IDispatch> out = contour_v.ToDispatch();
+        if (out) {
+            Variant cleaned;
+            if (SUCCEEDED(CallMethod(out.Get(), L"RemoveOverlaps", {}, &cleaned)) && cleaned.ToDispatch()) {
+                return cleaned.ToDispatch();
+            }
+            return out;
+        }
+    }
+
+    // Fallback path for CorelDRAW v16 (X6) if Curve.Contour is unavailable:
+    // create a temporary scratch shape on the active layer, apply CreateContour, separate,
+    // extract its Curve, and delete the temporary shapes.
+    if (!doc || !app) return nullptr;
+    ComPtr<IDispatch> active_layer = GetDispatchProp(doc, L"ActiveLayer");
+    if (!active_layer) return nullptr;
+
+    Variant tmp_shape_v;
+    if (FAILED(CallMethod(active_layer.Get(), L"CreateCurve", {Variant::FromDispatch(curve)}, &tmp_shape_v))) {
+        return nullptr;
+    }
+    ComPtr<IDispatch> tmp_shape = tmp_shape_v.ToDispatch();
+    if (!tmp_shape) return nullptr;
+
+    ComPtr<IDispatch> result_curve;
+    Variant effect_v;
+    hr = CallMethod(
+        tmp_shape.Get(),
+        L"CreateContour",
+        {
+            Variant::FromInt(direction),
+            Variant::FromDouble(offset_doc_units),
+            Variant::FromInt(1),
+            Variant::FromInt(0),  // cdrDirectFountainFillBlend
+            Variant::Missing(),
+            Variant::Missing(),
+            Variant::Missing(),
+            Variant::FromInt(0),
+            Variant::FromInt(0),
+            Variant::FromInt(cdrContourRoundCap),
+            Variant::FromInt(corner_type),
+            Variant::FromDouble(15.0),
+        },
+        &effect_v);
+
+    if (SUCCEEDED(hr)) {
+        ComPtr<IDispatch> effect = effect_v.ToDispatch();
+        ComPtr<IDispatch> contour_info = effect ? GetDispatchProp(effect.Get(), L"Contour") : nullptr;
+        ComPtr<IDispatch> contour_group = contour_info ? GetDispatchProp(contour_info.Get(), L"ContourGroup") : nullptr;
+        if (contour_group) {
+            ComPtr<IDispatch> cg_shapes = GetDispatchProp(contour_group.Get(), L"Shapes");
+            if (cg_shapes && GetIntProp(cg_shapes.Get(), L"Count", 0) > 0) {
+                Variant first_v;
+                if (SUCCEEDED(GetIndexedProp(cg_shapes.Get(), L"Item", Variant::FromInt(1), &first_v))) {
+                    ComPtr<IDispatch> cshape = first_v.ToDispatch();
+                    ComPtr<IDispatch> ccurve = cshape ? GetDispatchProp(cshape.Get(), L"DisplayCurve") : nullptr;
+                    if (!ccurve && cshape) ccurve = GetDispatchProp(cshape.Get(), L"Curve");
+                    if (ccurve) {
+                        Variant copy_v;
+                        if (SUCCEEDED(CallMethod(ccurve.Get(), L"GetCopy", {}, &copy_v))) {
+                            result_curve = copy_v.ToDispatch();
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    CallMethod(tmp_shape.Get(), L"Delete");
+    return result_curve;
+}
+
+bool GetShapeBBoxCenter(IDispatch* shape, double* cx, double* cy) {
+    if (!shape || !cx || !cy) return false;
+    double x1 = 0, y1 = 0, x2 = 0, y2 = 0;
+    if (SUCCEEDED(CallMethod(
+            shape,
+            L"GetBoundingBox",
+            {
+                Variant::ByRefDouble(&x1),
+                Variant::ByRefDouble(&y1),
+                Variant::ByRefDouble(&x2),
+                Variant::ByRefDouble(&y2),
+                Variant::FromBool(false),
+            }))) {
+        *cx = 0.5 * (x1 + x2);
+        *cy = 0.5 * (y1 + y2);
+        return true;
+    }
+    return false;
+}
+
+ComPtr<IDispatch> ReadStoredBaseCurve(IDispatch* shape) {
+    if (!shape) return nullptr;
+    ComPtr<IDispatch> props = GetDispatchProp(shape, L"Properties");
+    if (!props) return nullptr;
+    Variant crv_v;
+    if (FAILED(CallMethod(props.Get(), L"GetCurve", {Variant::FromString(kPropBaseCurveKey)}, &crv_v))) {
+        return nullptr;
+    }
+    return crv_v.ToDispatch();
+}
+
+}  // namespace
+
+double AppConvertUnits(IDispatch* app, double value, int from_unit, int to_unit) {
+    if (from_unit == to_unit) return value;
+    if (app) {
+        Variant res;
+        if (SUCCEEDED(CallMethod(
+                app,
+                L"ConvertUnits",
+                {
+                    Variant::FromDouble(value),
+                    Variant::FromInt(from_unit),
+                    Variant::FromInt(to_unit),
+                },
+                &res))) {
+            return res.ToDouble(value);
+        }
+    }
+    return ConvertUnitExact(value, from_unit, to_unit);
+}
+
+bool ExtractAndClassifyBoundaries(
+    IDispatch* app,
+    IDispatch* doc,
+    IDispatch* source_shape,
+    ExtractedBoundary* out) {
+    if (!app || !doc || !source_shape || !out) return false;
+
+    Variant full_v, outer_v, inner_v;
+    if (FAILED(CallMethod(doc, L"CreateCurve", {}, &full_v)) ||
+        FAILED(CallMethod(doc, L"CreateCurve", {}, &outer_v)) ||
+        FAILED(CallMethod(doc, L"CreateCurve", {}, &inner_v))) {
+        return false;
+    }
+
+    out->full_curve = full_v.ToDispatch();
+    out->outer_curve = outer_v.ToDispatch();
+    out->inner_curve = inner_v.ToDispatch();
+    if (!out->full_curve || !out->outer_curve || !out->inner_curve) return false;
+
+    CollectShapeCurves(source_shape, out->full_curve.Get());
+
+    ComPtr<IDispatch> subpaths = GetDispatchProp(out->full_curve.Get(), L"SubPaths");
+    if (!subpaths) return false;
+
+    const int sp_count = GetIntProp(subpaths.Get(), L"Count", 0);
+    if (sp_count <= 0) return false;
+
+    std::vector<ComPtr<IDispatch>> sp_objs;
+    std::vector<SubpathBounds> bounds;
+    sp_objs.reserve(static_cast<size_t>(sp_count));
+    bounds.reserve(static_cast<size_t>(sp_count));
+
+    for (int i = 1; i <= sp_count; ++i) {
+        Variant sp_v;
+        if (FAILED(GetIndexedProp(subpaths.Get(), L"Item", Variant::FromInt(i), &sp_v))) continue;
+        ComPtr<IDispatch> sp = sp_v.ToDispatch();
+        if (!sp) continue;
+        SubpathBounds b;
+        if (!GetSubpathBoundingBox(sp.Get(), &b)) continue;
+        sp_objs.push_back(std::move(sp));
+        bounds.push_back(b);
+    }
+
+    if (sp_objs.empty()) return false;
+
+    auto roles = ClassifySubpathNesting(bounds, [&](size_t outer_idx, size_t inner_idx) -> bool {
+        IDispatch* outer_sp = sp_objs[outer_idx].Get();
+        IDispatch* inner_sp = sp_objs[inner_idx].Get();
+        for (double t : {0.5, 0.15, 0.85}) {
+            double px = 0.0, py = 0.0;
+            if (GetSubpathSamplePoint(inner_sp, t, &px, &py) &&
+                IsSubpathPointInside(outer_sp, px, py)) {
+                return true;
+            }
+        }
+        return false;
+    });
+
+    out->summary = {};
+    for (size_t i = 0; i < sp_objs.size(); ++i) {
+        Variant copy_v;
+        if (FAILED(CallMethod(sp_objs[i].Get(), L"GetCopy", {}, &copy_v))) continue;
+        ComPtr<IDispatch> sp_copy = copy_v.ToDispatch();
+        if (!sp_copy) continue;
+
+        if (!bounds[i].closed) {
+            ++out->summary.open_count;
+            CallMethod(out->outer_curve.Get(), L"AppendCurve", {Variant::FromDispatch(sp_copy.Get())});
+            continue;
+        }
+        if (roles[i] == BoundaryRole::Outer) {
+            ++out->summary.outer_count;
+            CallMethod(out->outer_curve.Get(), L"AppendCurve", {Variant::FromDispatch(sp_copy.Get())});
+        } else {
+            ++out->summary.inner_count;
+            CallMethod(out->inner_curve.Get(), L"AppendCurve", {Variant::FromDispatch(sp_copy.Get())});
+        }
+    }
+    return (out->summary.outer_count + out->summary.inner_count + out->summary.open_count) > 0;
+}
+
+ComPtr<IDispatch> BuildOffsetCurve(
+    IDispatch* app,
+    IDispatch* doc,
+    const ExtractedBoundary& extracted,
+    const OutlineParams& params,
+    std::wstring* out_error) {
+    const int doc_unit = GetIntProp(doc, L"Unit", cdrInch);
+    const double signed_doc_offset = AppConvertUnits(app, params.distance, params.unit, doc_unit);
+    const double abs_doc_offset = std::fabs(signed_doc_offset);
+    const bool positive = (signed_doc_offset >= 0.0);
+    const int corner_type = MapCornerType(params.corner_choice);
+
+    Variant res_v;
+    if (FAILED(CallMethod(doc, L"CreateCurve", {}, &res_v))) {
+        if (out_error) *out_error = L"Failed to allocate result Curve.";
+        return nullptr;
+    }
+    ComPtr<IDispatch> result_curve = res_v.ToDispatch();
+    if (!result_curve) return nullptr;
+
+    const bool want_outer = (params.boundary_mode != BoundaryMode::InnerOnly) &&
+                            (extracted.summary.outer_count > 0 || extracted.summary.open_count > 0);
+    const bool want_inner = (params.boundary_mode != BoundaryMode::OuterOnly) &&
+                            (extracted.summary.inner_count > 0);
+
+    if (params.boundary_mode == BoundaryMode::InnerOnly && extracted.summary.inner_count == 0) {
+        if (out_error) *out_error = L"No inner boundary (hole) was detected on this object.";
+        return nullptr;
+    }
+
+    if (want_outer) {
+        const int dir = positive ? cdrContourOutside : cdrContourInside;
+        ComPtr<IDispatch> outer_res =
+            RunContourOnCurve(app, doc, extracted.outer_curve.Get(), abs_doc_offset, dir, corner_type);
+        if (outer_res) {
+            CallMethod(result_curve.Get(), L"AppendCurve", {Variant::FromDispatch(outer_res.Get())});
+        }
+    }
+
+    if (want_inner) {
+        int dir = cdrContourInside;
+        if (params.inner_direction == InnerDirection::StandardSolid) {
+            dir = positive ? cdrContourInside : cdrContourOutside;
+        } else {
+            dir = positive ? cdrContourOutside : cdrContourInside;
+        }
+        ComPtr<IDispatch> inner_res =
+            RunContourOnCurve(app, doc, extracted.inner_curve.Get(), abs_doc_offset, dir, corner_type);
+        if (inner_res) {
+            CallMethod(result_curve.Get(), L"AppendCurve", {Variant::FromDispatch(inner_res.Get())});
+        }
+    }
+
+    ComPtr<IDispatch> subpaths = GetDispatchProp(result_curve.Get(), L"SubPaths");
+    if (!subpaths || GetIntProp(subpaths.Get(), L"Count", 0) <= 0) {
+        if (out_error) {
+            *out_error = L"The requested offset collapsed all boundaries. Try a smaller distance.";
+        }
+        return nullptr;
+    }
+
+    Variant welded;
+    if (SUCCEEDED(CallMethod(result_curve.Get(), L"RemoveOverlaps", {}, &welded)) && welded.ToDispatch()) {
+        return welded.ToDispatch();
+    }
+    return result_curve;
+}
+
+bool ComputeCurveHandleAnchor(
+    IDispatch* doc,
+    IDispatch* curve,
+    double* out_x,
+    double* out_y,
+    double* out_nx,
+    double* out_ny) {
+    if (!curve || !out_x || !out_y || !out_nx || !out_ny) return false;
+    ComPtr<IDispatch> subpaths = GetDispatchProp(curve, L"SubPaths");
+    if (!subpaths || GetIntProp(subpaths.Get(), L"Count", 0) <= 0) return false;
+
+    // Choose the outer-most subpath with largest area for the primary drag handle
+    const int count = GetIntProp(subpaths.Get(), L"Count", 0);
+    ComPtr<IDispatch> best_sp;
+    double best_area = -1.0;
+    for (int i = 1; i <= count; ++i) {
+        Variant sp_v;
+        if (FAILED(GetIndexedProp(subpaths.Get(), L"Item", Variant::FromInt(i), &sp_v))) continue;
+        ComPtr<IDispatch> sp = sp_v.ToDispatch();
+        if (!sp) continue;
+        double a = std::fabs(GetDoubleProp(sp.Get(), L"Area", 0.0));
+        if (!best_sp || a > best_area) {
+            best_area = a;
+            best_sp = sp;
+        }
+    }
+    if (!best_sp) return false;
+
+    double px = 0.0, py = 0.0;
+    if (FAILED(CallMethod(
+            best_sp.Get(),
+            L"GetPointPositionAt",
+            {
+                Variant::ByRefDouble(&px),
+                Variant::ByRefDouble(&py),
+                Variant::FromDouble(0.0),
+                Variant::FromInt(cdrRelativeSegmentOffset),
+            }))) {
+        return false;
+    }
+
+    double nx = 1.0, ny = 0.0;
+    Variant vec_v;
+    if (SUCCEEDED(CallMethod(
+            best_sp.Get(),
+            L"GetPerpendicularVectorAt",
+            {
+                Variant::FromDouble(0.0),
+                Variant::FromInt(cdrRelativeSegmentOffset),
+                Variant::FromBool(true),
+            },
+            &vec_v))) {
+        ComPtr<IDispatch> vec = vec_v.ToDispatch();
+        if (vec) {
+            nx = GetDoubleProp(vec.Get(), L"x", 1.0);
+            ny = GetDoubleProp(vec.Get(), L"y", 0.0);
+        }
+    }
+
+    const double nlen = std::hypot(nx, ny);
+    if (nlen > 1e-9) {
+        nx /= nlen;
+        ny /= nlen;
+    } else {
+        nx = 1.0;
+        ny = 0.0;
+    }
+
+    // Ensure normal points strictly OUTWARD from the subpath
+    SubpathBounds b;
+    if (GetSubpathBoundingBox(best_sp.Get(), &b)) {
+        const double probe = std::max(1e-4, 0.005 * std::max(b.right - b.left, b.top - b.bottom));
+        if (IsSubpathPointInside(best_sp.Get(), px + nx * probe, py + ny * probe)) {
+            nx = -nx;
+            ny = -ny;
+        }
+    }
+
+    (void)doc;
+    *out_x = px;
+    *out_y = py;
+    *out_nx = nx;
+    *out_ny = ny;
+    return true;
+}
+
+bool WriteOutlineMetadata(
+    IDispatch* shape,
+    const OutlineMetadata& meta,
+    IDispatch* base_curve_or_null) {
+    if (!shape) return false;
+    ComPtr<IDispatch> props = GetDispatchProp(shape, L"Properties");
+    if (!props) return false;
+
+    const std::wstring encoded = SerializeMetadata(meta);
+    HRESULT hr = DispatchInvoke(
+        props.Get(),
+        DISPATCH_PROPERTYPUT,
+        L"Item",
+        {Variant::FromString(kPropMetaKey), Variant::FromInt(kPropMetaId), Variant::FromString(encoded)});
+    if (FAILED(hr)) return false;
+
+    if (base_curve_or_null) {
+        CallMethod(
+            props.Get(),
+            L"SetCurve",
+            {Variant::FromString(kPropBaseCurveKey), Variant::FromDispatch(base_curve_or_null)});
+    }
+    return true;
+}
+
+bool TryReadOutlineMetadata(IDispatch* shape, OutlineMetadata* out_meta) {
+    if (!shape || !out_meta) return false;
+    ComPtr<IDispatch> props = GetDispatchProp(shape, L"Properties");
+    if (!props) return false;
+
+    Variant exists_v;
+    if (FAILED(CallMethod(
+            props.Get(),
+            L"Exists",
+            {Variant::FromString(kPropMetaKey), Variant::FromInt(kPropMetaId)},
+            &exists_v)) ||
+        !exists_v.ToBool(false)) {
+        return false;
+    }
+
+    Variant item_v;
+    if (FAILED(DispatchInvoke(
+            props.Get(),
+            DISPATCH_PROPERTYGET,
+            L"Item",
+            {Variant::FromString(kPropMetaKey), Variant::FromInt(kPropMetaId)},
+            &item_v))) {
+        return false;
+    }
+
+    return DeserializeMetadata(item_v.ToWString(), out_meta);
+}
+
+bool CreateOutlineShapeAboveSource(
+    IDispatch* app,
+    IDispatch* doc,
+    IDispatch* source_shape,
+    const OutlineParams& params,
+    GeneratedOutlineResult* out) {
+    if (!app || !doc || !source_shape || !out) return false;
+
+    ExtractedBoundary extracted;
+    if (!ExtractAndClassifyBoundaries(app, doc, source_shape, &extracted)) {
+        out->error_message = L"Selected object does not contain convertible vector geometry.";
+        return false;
+    }
+
+    OptimizationGuard opt(app);
+    CallMethod(doc, L"BeginCommandGroup", {Variant::FromString(L"Generate Shape Outline")});
+
+    std::wstring err;
+    ComPtr<IDispatch> offset_curve = BuildOffsetCurve(app, doc, extracted, params, &err);
+    if (!offset_curve) {
+        CallMethod(doc, L"EndCommandGroup");
+        out->error_message = err.empty() ? L"Failed to compute shape outline." : err;
+        return false;
+    }
+
+    ComPtr<IDispatch> layer = GetDispatchProp(source_shape, L"Layer");
+    if (!layer) layer = GetDispatchProp(doc, L"ActiveLayer");
+    if (!layer) {
+        CallMethod(doc, L"EndCommandGroup");
+        out->error_message = L"No active layer available.";
+        return false;
+    }
+
+    Variant new_shape_v;
+    if (FAILED(CallMethod(layer.Get(), L"CreateCurve", {Variant::FromDispatch(offset_curve.Get())}, &new_shape_v))) {
+        CallMethod(doc, L"EndCommandGroup");
+        out->error_message = L"Failed to create outline shape on layer.";
+        return false;
+    }
+    ComPtr<IDispatch> new_shape = new_shape_v.ToDispatch();
+    if (!new_shape) {
+        CallMethod(doc, L"EndCommandGroup");
+        out->error_message = L"Created outline shape reference was null.";
+        return false;
+    }
+
+    // Ensure outline-only appearance (No Fill + crisp stroke)
+    ComPtr<IDispatch> fill = GetDispatchProp(new_shape.Get(), L"Fill");
+    if (fill) CallMethod(fill.Get(), L"ApplyNoFill");
+
+    ComPtr<IDispatch> outline = GetDispatchProp(new_shape.Get(), L"Outline");
+    if (outline) {
+        const int doc_unit = GetIntProp(doc, L"Unit", cdrInch);
+        const double stroke_doc = AppConvertUnits(app, params.outline_width_pt, cdrPoint, doc_unit);
+        PutProp(outline.Get(), L"Type", Variant::FromInt(cdrOutline));
+        PutProp(outline.Get(), L"Width", Variant::FromDouble(stroke_doc));
+
+        // Inherit source outline color if source has one; else use dark navy/black
+        ComPtr<IDispatch> src_outline = GetDispatchProp(source_shape, L"Outline");
+        bool copied_color = false;
+        if (src_outline && GetIntProp(src_outline.Get(), L"Type", cdrNoOutline) != cdrNoOutline) {
+            ComPtr<IDispatch> src_clr = GetDispatchProp(src_outline.Get(), L"Color");
+            if (src_clr) {
+                PutProp(outline.Get(), L"Color", Variant::FromDispatch(src_clr.Get()));
+                copied_color = true;
+            }
+        }
+        if (!copied_color) {
+            Variant clr_v;
+            if (SUCCEEDED(CallMethod(
+                    app, L"CreateRGBColor",
+                    {Variant::FromInt(0), Variant::FromInt(120), Variant::FromInt(215)}, &clr_v))) {
+                PutProp(outline.Get(), L"Color", clr_v);
+            }
+        }
+    }
+
+    // Place new outline shape directly above the source object
+    CallMethod(new_shape.Get(), L"OrderFrontOf", {Variant::FromDispatch(source_shape)});
+    PutProp(new_shape.Get(), L"Name", Variant::FromString(L"Shape Outline"));
+
+    OutlineMetadata meta;
+    meta.source_static_id = GetIntProp(source_shape, L"StaticID", 0);
+    meta.distance = params.distance;
+    meta.unit = params.unit;
+    meta.boundary_mode = params.boundary_mode;
+    meta.inner_direction = params.inner_direction;
+    meta.corner_choice = params.corner_choice;
+    meta.outline_width_pt = params.outline_width_pt;
+    ComputeCurveHandleAnchor(
+        doc, offset_curve.Get(), &meta.anchor_x, &meta.anchor_y, &meta.normal_x, &meta.normal_y);
+    GetShapeBBoxCenter(source_shape, &meta.base_center_x, &meta.base_center_y);
+    GetShapeBBoxCenter(new_shape.Get(), &meta.current_center_x, &meta.current_center_y);
+
+    WriteOutlineMetadata(new_shape.Get(), meta, extracted.full_curve.Get());
+
+    CallMethod(doc, L"EndCommandGroup");
+    CallMethod(new_shape.Get(), L"CreateSelection");
+
+    out->outline_shape = new_shape;
+    out->outline_curve = offset_curve;
+    out->metadata = meta;
+    return true;
+}
+
+ComPtr<IDispatch> ComputePreviewCurveFromMetadata(
+    IDispatch* app,
+    IDispatch* doc,
+    IDispatch* outline_shape,
+    const OutlineMetadata& meta,
+    double new_distance_user_units) {
+    if (!app || !doc || !outline_shape) return nullptr;
+
+    ComPtr<IDispatch> base_curve = ReadStoredBaseCurve(outline_shape);
+    if (!base_curve) return nullptr;
+
+    // If the user moved the outline shape since creation/last update, align base_curve delta
+    double now_cx = 0.0, now_cy = 0.0;
+    if (GetShapeBBoxCenter(outline_shape, &now_cx, &now_cy)) {
+        const double dx = now_cx - meta.current_center_x;
+        const double dy = now_cy - meta.current_center_y;
+        if (std::fabs(dx) > 1e-6 || std::fabs(dy) > 1e-6) {
+            Variant copy_v;
+            if (SUCCEEDED(CallMethod(base_curve.Get(), L"GetCopy", {}, &copy_v)) && copy_v.ToDispatch()) {
+                base_curve = copy_v.ToDispatch();
+                ComPtr<IDispatch> sps = GetDispatchProp(base_curve.Get(), L"SubPaths");
+                const int cnt = sps ? GetIntProp(sps.Get(), L"Count", 0) : 0;
+                for (int i = 1; i <= cnt; ++i) {
+                    Variant sp_v;
+                    if (SUCCEEDED(GetIndexedProp(sps.Get(), L"Item", Variant::FromInt(i), &sp_v)) &&
+                        sp_v.ToDispatch()) {
+                        CallMethod(sp_v.ToDispatch().Get(), L"Move", {Variant::FromDouble(dx), Variant::FromDouble(dy)});
+                    }
+                }
+            }
+        }
+    }
+
+    // Classify subpaths on base_curve
+    ComPtr<IDispatch> subpaths = GetDispatchProp(base_curve.Get(), L"SubPaths");
+    if (!subpaths) return nullptr;
+    const int sp_count = GetIntProp(subpaths.Get(), L"Count", 0);
+    if (sp_count <= 0) return nullptr;
+
+    ExtractedBoundary extracted;
+    Variant outer_v, inner_v;
+    if (FAILED(CallMethod(doc, L"CreateCurve", {}, &outer_v)) ||
+        FAILED(CallMethod(doc, L"CreateCurve", {}, &inner_v))) {
+        return nullptr;
+    }
+    extracted.full_curve = base_curve;
+    extracted.outer_curve = outer_v.ToDispatch();
+    extracted.inner_curve = inner_v.ToDispatch();
+
+    std::vector<ComPtr<IDispatch>> sp_objs;
+    std::vector<SubpathBounds> bounds;
+    for (int i = 1; i <= sp_count; ++i) {
+        Variant sp_v;
+        if (FAILED(GetIndexedProp(subpaths.Get(), L"Item", Variant::FromInt(i), &sp_v))) continue;
+        ComPtr<IDispatch> sp = sp_v.ToDispatch();
+        if (!sp) continue;
+        SubpathBounds b;
+        if (GetSubpathBoundingBox(sp.Get(), &b)) {
+            sp_objs.push_back(sp);
+            bounds.push_back(b);
+        }
+    }
+
+    auto roles = ClassifySubpathNesting(bounds, [&](size_t outer_idx, size_t inner_idx) -> bool {
+        IDispatch* outer_sp = sp_objs[outer_idx].Get();
+        IDispatch* inner_sp = sp_objs[inner_idx].Get();
+        for (double t : {0.5, 0.15, 0.85}) {
+            double px = 0.0, py = 0.0;
+            if (GetSubpathSamplePoint(inner_sp, t, &px, &py) &&
+                IsSubpathPointInside(outer_sp, px, py)) {
+                return true;
+            }
+        }
+        return false;
+    });
+
+    for (size_t i = 0; i < sp_objs.size(); ++i) {
+        Variant copy_v;
+        if (FAILED(CallMethod(sp_objs[i].Get(), L"GetCopy", {}, &copy_v))) continue;
+        ComPtr<IDispatch> sp_copy = copy_v.ToDispatch();
+        if (!sp_copy) continue;
+        if (!bounds[i].closed) {
+            ++extracted.summary.open_count;
+            CallMethod(extracted.outer_curve.Get(), L"AppendCurve", {Variant::FromDispatch(sp_copy.Get())});
+        } else if (roles[i] == BoundaryRole::Outer) {
+            ++extracted.summary.outer_count;
+            CallMethod(extracted.outer_curve.Get(), L"AppendCurve", {Variant::FromDispatch(sp_copy.Get())});
+        } else {
+            ++extracted.summary.inner_count;
+            CallMethod(extracted.inner_curve.Get(), L"AppendCurve", {Variant::FromDispatch(sp_copy.Get())});
+        }
+    }
+
+    OutlineParams p;
+    p.distance = new_distance_user_units;
+    p.unit = meta.unit;
+    p.boundary_mode = meta.boundary_mode;
+    p.inner_direction = meta.inner_direction;
+    p.corner_choice = meta.corner_choice;
+    p.outline_width_pt = meta.outline_width_pt;
+    return BuildOffsetCurve(app, doc, extracted, p, nullptr);
+}
+
+bool UpdateOutlineShapeOffset(
+    IDispatch* app,
+    IDispatch* doc,
+    IDispatch* outline_shape,
+    const OutlineMetadata& old_meta,
+    double new_distance_user_units,
+    OutlineMetadata* out_new_meta) {
+    if (!app || !doc || !outline_shape) return false;
+
+    OptimizationGuard opt(app);
+    ComPtr<IDispatch> new_curve =
+        ComputePreviewCurveFromMetadata(app, doc, outline_shape, old_meta, new_distance_user_units);
+    if (!new_curve) return false;
+
+    CallMethod(doc, L"BeginCommandGroup", {Variant::FromString(L"Adjust Shape Outline")});
+
+    // Preserve translation of base_curve if shape was moved
+    ComPtr<IDispatch> base_curve = ReadStoredBaseCurve(outline_shape);
+    double now_cx = 0.0, now_cy = 0.0;
+    if (base_curve && GetShapeBBoxCenter(outline_shape, &now_cx, &now_cy)) {
+        const double dx = now_cx - old_meta.current_center_x;
+        const double dy = now_cy - old_meta.current_center_y;
+        if (std::fabs(dx) > 1e-6 || std::fabs(dy) > 1e-6) {
+            ComPtr<IDispatch> sps = GetDispatchProp(base_curve.Get(), L"SubPaths");
+            const int cnt = sps ? GetIntProp(sps.Get(), L"Count", 0) : 0;
+            for (int i = 1; i <= cnt; ++i) {
+                Variant sp_v;
+                if (SUCCEEDED(GetIndexedProp(sps.Get(), L"Item", Variant::FromInt(i), &sp_v)) &&
+                    sp_v.ToDispatch()) {
+                    CallMethod(sp_v.ToDispatch().Get(), L"Move", {Variant::FromDouble(dx), Variant::FromDouble(dy)});
+                }
+            }
+        }
+    }
+
+    HRESULT hr = PutProp(outline_shape, L"Curve", Variant::FromDispatch(new_curve.Get()));
+    if (FAILED(hr)) {
+        CallMethod(doc, L"EndCommandGroup");
+        return false;
+    }
+
+    OutlineMetadata updated = old_meta;
+    updated.distance = new_distance_user_units;
+    ComputeCurveHandleAnchor(
+        doc, new_curve.Get(), &updated.anchor_x, &updated.anchor_y, &updated.normal_x, &updated.normal_y);
+    GetShapeBBoxCenter(outline_shape, &updated.current_center_x, &updated.current_center_y);
+    WriteOutlineMetadata(outline_shape, updated, base_curve.Get());
+
+    CallMethod(doc, L"EndCommandGroup");
+    if (out_new_meta) *out_new_meta = updated;
+    return true;
+}
+
+}  // namespace corel_outline
