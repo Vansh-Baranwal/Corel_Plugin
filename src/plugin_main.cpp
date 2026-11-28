@@ -85,18 +85,32 @@ public:
                 if (v_cmd.vt == VT_BSTR && v_cmd.bstrVal &&
                     wcscmp(v_cmd.bstrVal, kPluginCommandId) == 0) {
                     const bool has_doc = app_ && GetDispatchProp(app_.Get(), L"ActiveDocument");
-                    const VARIANT& v_en = pDispParams->rgvarg[1];
-                    if ((v_en.vt & VT_BYREF) && v_en.pboolVal) {
-                        *v_en.pboolVal = has_doc ? VARIANT_TRUE : VARIANT_FALSE;
-                    }
-                    const VARIANT& v_chk = pDispParams->rgvarg[0];
-                    if ((v_chk.vt & VT_BYREF) && v_chk.plVal) {
-                        const std::wstring active_guid =
-                            app_ ? GetStringProp(app_.Get(), L"ActiveToolStateGuid") : L"";
-                        *v_chk.plVal = (_wcsicmp(active_guid.c_str(), kToolStateGuid) == 0)
-                                           ? cdrCommandChecked
-                                           : cdrCommandUnchecked;
-                    }
+                    auto set_out_bool = [](const VARIANT& v, bool val) {
+                        VARIANT_BOOL vb = val ? VARIANT_TRUE : VARIANT_FALSE;
+                        if (v.vt == (VT_BOOL | VT_BYREF) && v.pboolVal) {
+                            *v.pboolVal = vb;
+                        } else if (v.vt == (VT_VARIANT | VT_BYREF) && v.pvarVal) {
+                            VariantClear(v.pvarVal);
+                            v.pvarVal->vt = VT_BOOL;
+                            v.pvarVal->boolVal = vb;
+                        }
+                    };
+                    auto set_out_int = [](const VARIANT& v, int val) {
+                        if (v.vt == (VT_I4 | VT_BYREF) && v.plVal) {
+                            *v.plVal = val;
+                        } else if (v.vt == (VT_VARIANT | VT_BYREF) && v.pvarVal) {
+                            VariantClear(v.pvarVal);
+                            v.pvarVal->vt = VT_I4;
+                            v.pvarVal->lVal = val;
+                        }
+                    };
+                    set_out_bool(pDispParams->rgvarg[1], has_doc);
+                    const std::wstring active_guid =
+                        app_ ? GetStringProp(app_.Get(), L"ActiveToolStateGuid") : L"";
+                    const int chk = (_wcsicmp(active_guid.c_str(), kToolStateGuid) == 0)
+                                        ? cdrCommandChecked
+                                        : cdrCommandUnchecked;
+                    set_out_int(pDispParams->rgvarg[0], chk);
                 }
             }
             return S_OK;
@@ -288,7 +302,7 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD reason, LPVOID) {
     return TRUE;
 }
 
-extern "C" __declspec(dllexport) DWORD APIENTRY AttachPlugin(void** ppIPlugin) {
+extern "C" DWORD APIENTRY AttachPlugin(void** ppIPlugin) {
     if (!ppIPlugin) return 0;
     *ppIPlugin = new corel_outline::OutlinePlugin();
     return 0x100;

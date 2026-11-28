@@ -276,7 +276,12 @@ bool ShowOutlineInputDialog(
 
     static const wchar_t* kClassName = L"CorelOutlinePluginDialogClass";
     static bool registered = false;
-    HINSTANCE hinst = GetModuleHandleW(nullptr);
+    HMODULE hinst = nullptr;
+    GetModuleHandleExW(
+        GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+        reinterpret_cast<LPCWSTR>(&OutlineDialogWndProc),
+        &hinst);
+    if (!hinst) hinst = GetModuleHandleW(nullptr);
     if (!registered) {
         WNDCLASSEXW wc{};
         wc.cbSize = sizeof(wc);

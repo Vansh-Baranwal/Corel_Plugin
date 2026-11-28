@@ -1,0 +1,33 @@
+@echo off
+setlocal enabledelayedexpansion
+
+set "VCVARS_DIR=C:\Program Files\Microsoft Visual Studio\18\Community\VC\Auxiliary\Build"
+if not exist "%VCVARS_DIR%\vcvars64.bat" (
+    echo ERROR: Visual Studio VC build scripts not found at "%VCVARS_DIR%"
+    exit /b 1
+)
+
+if not exist build mkdir build
+if not exist dist\x64 mkdir dist\x64
+if not exist dist\x86 mkdir dist\x86
+
+set "SRCS=src\plugin_main.cpp src\outline_tool_state.cpp src\boundary_engine.cpp src\outline_dialog.cpp"
+set "LIBS=ole32.lib oleaut32.lib user32.lib gdi32.lib comctl32.lib"
+set "CFLAGS=/nologo /std:c++17 /O2 /W4 /EHsc /MT /DUNICODE /D_UNICODE"
+
+echo === Building x64 CPG plugin ===
+cmd /c "call "%VCVARS_DIR%\vcvars64.bat" >nul && cl %CFLAGS% /LD %SRCS% /Fe:dist\x64\ShapeOutlinePlugin.cpg /Fo:build\x64_ /link /DEF:src\plugin.def %LIBS%"
+if errorlevel 1 exit /b 1
+
+echo === Building x86 CPG plugin ===
+cmd /c "call "%VCVARS_DIR%\vcvarsamd64_x86.bat" >nul && cl %CFLAGS% /LD %SRCS% /Fe:dist\x86\ShapeOutlinePlugin.cpg /Fo:build\x86_ /link /DEF:src\plugin.def %LIBS%"
+if errorlevel 1 exit /b 1
+
+echo === Building and running C++ unit tests ===
+cmd /c "call "%VCVARS_DIR%\vcvars64.bat" >nul && cl %CFLAGS% tests\test_geometry.cpp /Fe:build\test_geometry.exe /Fo:build\test_"
+if errorlevel 1 exit /b 1
+
+build\test_geometry.exe
+if errorlevel 1 exit /b 1
+
+echo === Build and unit tests succeeded ===
