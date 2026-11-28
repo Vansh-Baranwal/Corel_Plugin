@@ -25,11 +25,17 @@ echo === Building x86 CPG plugin ===
 cmd /c "call "%VCVARS_DIR%\vcvarsamd64_x86.bat" >nul && cl %CFLAGS% /LD %SRCS% /Fe:dist\x86\ShapeOutlinePlugin.cpg /Fo:build\x86\ /link /DEF:src\plugin.def %LIBS%"
 if errorlevel 1 exit /b 1
 
-echo === Building and running C++ unit tests ===
+echo === Building and running C++ unit and host tests ===
 cmd /c "call "%VCVARS_DIR%\vcvars64.bat" >nul && cl %CFLAGS% tests\test_geometry.cpp /Fe:build\test_geometry.exe /Fo:build\test\"
+if errorlevel 1 exit /b 1
+
+cmd /c "call "%VCVARS_DIR%\vcvars64.bat" >nul && cl %CFLAGS% tests\test_plugin_host.cpp /Fe:build\test_plugin_host.exe /Fo:build\test_ /link ole32.lib oleaut32.lib"
 if errorlevel 1 exit /b 1
 
 build\test_geometry.exe
 if errorlevel 1 exit /b 1
 
-echo === Build and unit tests succeeded ===
+build\test_plugin_host.exe
+if errorlevel 1 exit /b 1
+
+echo === Build and all C++ tests succeeded ===
