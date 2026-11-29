@@ -311,7 +311,7 @@ bool OutlineToolState::RunOutlineWorkflowForShapes(
         extracted.summary.selected_shape_count = 1;
 
         OutlineParams params = last_params_;
-        if (params.distance == 3.0) {
+        if (params.distance == 0.5) {
             const int doc_unit = GetIntProp(doc, L"Unit", cdrMillimeter);
             if (FindUnitByCdrId(doc_unit)->cdr_unit == doc_unit) {
                 params.unit = doc_unit;
@@ -319,8 +319,10 @@ bool OutlineToolState::RunOutlineWorkflowForShapes(
         }
 
         if (!ShowOutlineInputDialog(GetMainWindowHandle(), extracted.summary, &params)) {
+            if (attrs_) CallMethod(attrs_.Get(), L"SetFocus");
             return false;
         }
+        if (attrs_) CallMethod(attrs_.Get(), L"SetFocus");
         last_params_ = params;
 
         GeneratedOutlineResult gen;
@@ -338,9 +340,18 @@ bool OutlineToolState::RunOutlineWorkflowForShapes(
         return true;
     }
 
-    // Multiple objects selected: summarize common merged boundary & show Multi-Object Mode option
-    ExtractedBoundary merged_preview;
-    if (!ExtractCommonMergedBoundary(app_.Get(), doc, shapes, &merged_preview)) {
+    // Multiple objects selected: summarize boundaries in memory without mutating document/Undo stack
+    BoundarySummary multi_summary;
+    multi_summary.selected_shape_count = static_cast<int>(shapes.size());
+    for (const auto& sh : shapes) {
+        ExtractedBoundary each_eb;
+        if (ExtractAndClassifyBoundaries(app_.Get(), doc, sh.Get(), &each_eb)) {
+            multi_summary.outer_count += each_eb.summary.outer_count;
+            multi_summary.inner_count += each_eb.summary.inner_count;
+            multi_summary.open_count += each_eb.summary.open_count;
+        }
+    }
+    if (multi_summary.outer_count + multi_summary.inner_count + multi_summary.open_count == 0) {
         MessageBoxW(
             GetMainWindowHandle(),
             L"None of the selected objects contain convertible vector outlines.",
@@ -348,19 +359,20 @@ bool OutlineToolState::RunOutlineWorkflowForShapes(
             MB_ICONINFORMATION);
         return false;
     }
-    merged_preview.summary.selected_shape_count = static_cast<int>(shapes.size());
 
     OutlineParams params = last_params_;
-    if (params.distance == 3.0) {
+    if (params.distance == 0.5) {
         const int doc_unit = GetIntProp(doc, L"Unit", cdrMillimeter);
         if (FindUnitByCdrId(doc_unit)->cdr_unit == doc_unit) {
             params.unit = doc_unit;
         }
     }
 
-    if (!ShowOutlineInputDialog(GetMainWindowHandle(), merged_preview.summary, &params)) {
+    if (!ShowOutlineInputDialog(GetMainWindowHandle(), multi_summary, &params)) {
+        if (attrs_) CallMethod(attrs_.Get(), L"SetFocus");
         return false;
     }
+    if (attrs_) CallMethod(attrs_.Get(), L"SetFocus");
     last_params_ = params;
 
     if (params.multi_mode == MultiObjectMode::Common) {
@@ -411,14 +423,17 @@ HRESULT __stdcall OutlineToolState::OnStartState(IDispatch* StateAttributes) {
     drag_index_ = -1;
     drag_has_cached_extracted_ = false;
     is_marquee_ = false;
+    marquee_pending_ = false;
     marquee_moved_ = false;
     suppress_next_click_ = false;
 
     if (attrs_) {
         PutProp(attrs_.Get(), L"AllowTempPickState", Variant::FromBool(true));
         PutProp(attrs_.Get(), L"AllowAutopan", Variant::FromBool(true));
-        PutProp(attrs_.Get(), L"CanUpdateSelectionOnMouseClick", Variant::FromBool(false));
-        PutProp(attrs_.Get(), L"DeselectOnLButtonDown", Variant::FromBool(false));
+        PutProp(attrs_.Get(), L"AllowContextMenu", Variant::FromBool(true));
+        PutProp(attrs_.Get(), L"CanUpdateSelectionOnMouseClick", Variant::FromBool(true));
+        PutProp(attrs_.Get(), L"DeselectOnLButtonDown", Variant::FromBool(true));
+        PutProp(attrs_.Get(), L"EnterGraceStateOnLButtonDown", Variant::FromBool(true));
         CallMethod(attrs_.Get(), L"SetCursor", {Variant::FromInt(cdrCursorPickOvertarget)});
         PutProp(
             attrs_.Get(),
@@ -543,8 +558,13 @@ HRESULT __stdcall OutlineToolState::OnMouseMove(IDispatch* pt) {
     }
 
     if (!is_dragging_) {
+        bool need_refresh = false;
         bool any_hot = false;
         for (size_t i = 0; i < handles_.size(); ++i) {
+            if (!handles_[i].shape || GetIntProp(handles_[i].shape.Get(), L"StaticID", 0) == 0) {
+                need_refresh = true;
+                break;
+            }
             IDispatch* h = handles_[i].on_screen_handle.Get();
             if (!h) continue;
             CallMethod(h, L"UpdateHotTracking", {Variant::FromDouble(x), Variant::FromDouble(y)});
@@ -568,6 +588,9 @@ HRESULT __stdcall OutlineToolState::OnMouseMove(IDispatch* pt) {
                     CallMethod(preview_text_.Get(), L"Show");
                 }
             }
+        }
+        if (need_refresh) {
+            RefreshPageHandles();
         }
         if (!any_hot && preview_text_) {
             CallMethod(preview_text_.Get(), L"Hide");
@@ -697,19 +720,29 @@ HRESULT __stdcall OutlineToolState::OnLButtonDown(IDispatch* pt) {
 
         if (attrs_) CallMethod(attrs_.Get(), L"CaptureMouse");
     } else {
-        is_marquee_ = true;
+        marquee_pending_ = true;
         marquee_moved_ = false;
         marquee_start_x_ = x;
         marquee_start_y_ = y;
         marquee_curr_x_ = x;
         marquee_curr_y_ = y;
         if (!doc_) doc_ = GetDispatchProp(app_.Get(), L"ActiveDocument");
-        if (attrs_) CallMethod(attrs_.Get(), L"CaptureMouse");
     }
     return S_OK;
 }
 
-HRESULT __stdcall OutlineToolState::OnLButtonDownLeaveGrace(IDispatch*) {
+HRESULT __stdcall OutlineToolState::OnLButtonDownLeaveGrace(IDispatch* pt) {
+    ComPtr<OutlineToolState> self_guard(this, true);
+    if (marquee_pending_) {
+        marquee_pending_ = false;
+        is_marquee_ = true;
+        marquee_moved_ = true;
+        if (pt) {
+            marquee_curr_x_ = GetDoubleProp(pt, L"x", marquee_start_x_);
+            marquee_curr_y_ = GetDoubleProp(pt, L"y", marquee_start_y_);
+        }
+        if (attrs_) CallMethod(attrs_.Get(), L"CaptureMouse");
+    }
     return S_OK;
 }
 
@@ -795,11 +828,10 @@ HRESULT __stdcall OutlineToolState::OnLButtonUp(IDispatch* pt) {
                     RunOutlineWorkflowForShapes(doc.Get(), picked);
                 }
             }
-        } else {
-            suppress_next_click_ = true;
-            HandleSingleClickAt(marquee_start_x_, marquee_start_y_);
         }
         marquee_moved_ = false;
+    } else if (marquee_pending_) {
+        marquee_pending_ = false;
     }
     (void)pt;
     return S_OK;
@@ -918,10 +950,29 @@ HRESULT __stdcall OutlineToolState::OnRButtonUp(IDispatch*, VARIANT_BOOL* Handle
 }
 
 HRESULT __stdcall OutlineToolState::OnKeyDown(LONG KeyCode, VARIANT_BOOL* Handled) {
+    ComPtr<OutlineToolState> self_guard(this, true);
     if (Handled) *Handled = VARIANT_FALSE;
+    if ((KeyCode == 'Z' || KeyCode == 'Y') && (GetKeyState(VK_CONTROL) & 0x8000) != 0) {
+        if (is_dragging_) EndDrag(false);
+        if (is_marquee_) {
+            is_marquee_ = false;
+            marquee_moved_ = false;
+            if (attrs_) CallMethod(attrs_.Get(), L"ReleaseMouse");
+            if (marquee_curve_) CallMethod(marquee_curve_.Get(), L"Hide");
+        }
+        marquee_pending_ = false;
+        // Return Handled=FALSE so CorelDRAW executes Undo/Redo natively
+        return S_OK;
+    }
     if (KeyCode == VK_ESCAPE) {
         if (is_dragging_) {
             EndDrag(false);
+            if (Handled) *Handled = VARIANT_TRUE;
+        } else if (is_marquee_) {
+            is_marquee_ = false;
+            marquee_moved_ = false;
+            if (attrs_) CallMethod(attrs_.Get(), L"ReleaseMouse");
+            if (marquee_curve_) CallMethod(marquee_curve_.Get(), L"Hide");
             if (Handled) *Handled = VARIANT_TRUE;
         } else if (attrs_) {
             CallMethod(attrs_.Get(), L"ExitTemporaryToolState");

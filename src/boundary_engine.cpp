@@ -1048,13 +1048,17 @@ bool CreateCommonOutlineForShapes(
     const OutlineParams& params,
     GeneratedOutlineResult* out) {
     if (!app || !doc || shapes.empty() || !out) return false;
+    CallMethod(doc, L"BeginCommandGroup", {Variant::FromString(L"Generate Common Shape Outline")});
     ExtractedBoundary extracted;
     if (!ExtractCommonMergedBoundary(app, doc, shapes, &extracted)) {
+        CallMethod(doc, L"EndCommandGroup");
         out->error_message = L"Selected objects do not contain convertible vector geometry.";
         return false;
     }
-    return FinalizeOutlineShapeFromExtracted(
+    const bool ok = FinalizeOutlineShapeFromExtracted(
         app, doc, shapes[0].Get(), extracted, params, L"Generate Common Shape Outline", out);
+    CallMethod(doc, L"EndCommandGroup");
+    return ok;
 }
 
 ComPtr<IDispatch> ComputePreviewCurveFromMetadata(

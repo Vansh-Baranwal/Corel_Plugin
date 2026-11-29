@@ -110,14 +110,13 @@ void UpdateInnerDirectionEnable(DialogState* state) {
     EnableWindow(state->hwnd_inner_dir, enable_inner ? TRUE : FALSE);
 }
 
-LRESULT CALLBACK OutlineDialogWndProc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) {
-    auto* state = reinterpret_cast<DialogState*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
+INT_PTR CALLBACK OutlineDialogProc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) {
+    auto* state = reinterpret_cast<DialogState*>(GetWindowLongPtrW(hwnd, DWLP_USER));
 
     switch (msg) {
-    case WM_CREATE: {
-        auto* cs = reinterpret_cast<CREATESTRUCTW*>(lparam);
-        state = reinterpret_cast<DialogState*>(cs->lpCreateParams);
-        SetWindowLongPtrW(hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(state));
+    case WM_INITDIALOG: {
+        state = reinterpret_cast<DialogState*>(lparam);
+        SetWindowLongPtrW(hwnd, DWLP_USER, reinterpret_cast<LONG_PTR>(state));
 
         state->ui_font = CreateUiFont(hwnd);
         HFONT f = state->ui_font;
@@ -218,9 +217,25 @@ LRESULT CALLBACK OutlineDialogWndProc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM
         SendMessageW(btn_cancel, WM_SETFONT, reinterpret_cast<WPARAM>(f), TRUE);
 
         UpdateInnerDirectionEnable(state);
+
+        HWND parent = GetParent(hwnd);
+        RECT parent_rect{};
+        if (parent && GetWindowRect(parent, &parent_rect)) {
+        } else {
+            SystemParametersInfoW(SPI_GETWORKAREA, 0, &parent_rect, 0);
+        }
+        int w = ScaleDpi(hwnd, 384);
+        int h = ScaleDpi(hwnd, is_multi ? 302 : 268) +
+                (GetSystemMetrics(SM_CYCAPTION) + 2 * GetSystemMetrics(SM_CYFIXEDFRAME));
+        int x = parent_rect.left + ((parent_rect.right - parent_rect.left) - w) / 2;
+        int y = parent_rect.top + ((parent_rect.bottom - parent_rect.top) - h) / 2;
+        SetWindowPos(hwnd, HWND_TOP, x, y, w, h, SWP_NOACTIVATE);
+
+        SetForegroundWindow(hwnd);
+        SetActiveWindow(hwnd);
         SetFocus(state->hwnd_dist);
         SendMessageW(state->hwnd_dist, EM_SETSEL, 0, -1);
-        return 0;
+        return FALSE;
     }
 
     case WM_COMMAND: {
@@ -228,20 +243,20 @@ LRESULT CALLBACK OutlineDialogWndProc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM
         const int code = HIWORD(wparam);
         if (id == kCtrlBoundaryCombo && code == CBN_SELCHANGE) {
             UpdateInnerDirectionEnable(state);
-            return 0;
+            return TRUE;
         }
         if (id == kCtrlOkBtn && state) {
             double dist = 0.0;
             if (!TryParseDouble(GetWindowTextStr(state->hwnd_dist), &dist)) {
                 MessageBoxW(hwnd, L"Please enter a valid numeric outline distance.", L"Shape Outline", MB_ICONWARNING);
                 SetFocus(state->hwnd_dist);
-                return 0;
+                return TRUE;
             }
             double width_pt = 0.5;
             if (!TryParseDouble(GetWindowTextStr(state->hwnd_width), &width_pt) || width_pt < 0.0) {
                 MessageBoxW(hwnd, L"Please enter a non-negative outline stroke width (in pt).", L"Shape Outline", MB_ICONWARNING);
                 SetFocus(state->hwnd_width);
-                return 0;
+                return TRUE;
             }
 
             int unit_idx = static_cast<int>(SendMessageW(state->hwnd_unit, CB_GETCURSEL, 0, 0));
@@ -263,35 +278,30 @@ LRESULT CALLBACK OutlineDialogWndProc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM
             state->params->outline_width_pt = width_pt;
 
             state->accepted = true;
-            state->done = true;
-            DestroyWindow(hwnd);
-            return 0;
+            EndDialog(hwnd, IDOK);
+            return TRUE;
         }
         if (id == kCtrlCancelBtn && state) {
             state->accepted = false;
-            state->done = true;
-            DestroyWindow(hwnd);
-            return 0;
+            EndDialog(hwnd, IDCANCEL);
+            return TRUE;
         }
         break;
     }
 
     case WM_CLOSE:
-        if (state) {
-            state->accepted = false;
-            state->done = true;
-        }
-        DestroyWindow(hwnd);
-        return 0;
+        if (state) state->accepted = false;
+        EndDialog(hwnd, IDCANCEL);
+        return TRUE;
 
     case WM_DESTROY:
         if (state && state->ui_font) {
             DeleteObject(state->ui_font);
             state->ui_font = nullptr;
         }
-        return 0;
+        return TRUE;
     }
-    return DefWindowProcW(hwnd, msg, wparam, lparam);
+    return FALSE;
 }
 
 }  // namespace
@@ -302,77 +312,33 @@ bool ShowOutlineInputDialog(
     OutlineParams* params) {
     if (!params) return false;
 
-    static const wchar_t* kClassName = L"CorelOutlinePluginDialogClass";
-    static bool registered = false;
     HMODULE hinst = nullptr;
     GetModuleHandleExW(
         GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
-        reinterpret_cast<LPCWSTR>(&OutlineDialogWndProc),
+        reinterpret_cast<LPCWSTR>(&OutlineDialogProc),
         &hinst);
     if (!hinst) hinst = GetModuleHandleW(nullptr);
-    if (!registered) {
-        WNDCLASSEXW wc{};
-        wc.cbSize = sizeof(wc);
-        wc.lpfnWndProc = OutlineDialogWndProc;
-        wc.hInstance = hinst;
-        wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
-        wc.hbrBackground = reinterpret_cast<HBRUSH>(COLOR_BTNFACE + 1);
-        wc.lpszClassName = kClassName;
-        RegisterClassExW(&wc);
-        registered = true;
-    }
 
     DialogState state;
     state.summary = &summary;
     state.params = params;
 
-    RECT parent_rect{};
-    if (parent_hwnd && GetWindowRect(parent_hwnd, &parent_rect)) {
-    } else {
-        SystemParametersInfoW(SPI_GETWORKAREA, 0, &parent_rect, 0);
-    }
+#pragma pack(push, 2)
+    struct DialogTemplateBuf {
+        DLGTEMPLATE hdr{};
+        WORD menu = 0;
+        WORD wnd_class = 0;
+        wchar_t title[24] = L"Shape Outline Generator";
+    } tpl;
+#pragma pack(pop)
+    tpl.hdr.style = DS_MODALFRAME | WS_POPUP | WS_CAPTION | WS_SYSMENU | WS_VISIBLE;
+    tpl.hdr.cdit = 0;
+    tpl.hdr.cx = 240;
+    tpl.hdr.cy = 160;
 
-    int w = ScaleDpi(parent_hwnd, 384);
-    int h = ScaleDpi(parent_hwnd, (summary.selected_shape_count > 1) ? 330 : 296);
-    int x = parent_rect.left + ((parent_rect.right - parent_rect.left) - w) / 2;
-    int y = parent_rect.top + ((parent_rect.bottom - parent_rect.top) - h) / 2;
-
-    if (parent_hwnd) EnableWindow(parent_hwnd, FALSE);
-
-    HWND dlg = CreateWindowExW(
-        WS_EX_DLGMODALFRAME | WS_EX_WINDOWEDGE,
-        kClassName,
-        L"Shape Outline Generator",
-        WS_POPUP | WS_CAPTION | WS_SYSMENU | WS_VISIBLE,
-        x, y, w, h,
-        parent_hwnd, nullptr, hinst, &state);
-
-    if (!dlg) {
-        if (parent_hwnd) EnableWindow(parent_hwnd, TRUE);
-        return false;
-    }
-
-    MSG msg;
-    while (!state.done && IsWindow(dlg) && GetMessageW(&msg, nullptr, 0, 0) > 0) {
-        if (msg.message == WM_KEYDOWN && msg.wParam == VK_ESCAPE) {
-            SendMessageW(dlg, WM_CLOSE, 0, 0);
-            continue;
-        }
-        if (msg.message == WM_KEYDOWN && msg.wParam == VK_RETURN) {
-            SendMessageW(dlg, WM_COMMAND, MAKEWPARAM(kCtrlOkBtn, BN_CLICKED), 0);
-            continue;
-        }
-        if (!IsDialogMessageW(dlg, &msg)) {
-            TranslateMessage(&msg);
-            DispatchMessageW(&msg);
-        }
-    }
-
-    if (parent_hwnd) {
-        EnableWindow(parent_hwnd, TRUE);
-        SetForegroundWindow(parent_hwnd);
-    }
-    return state.accepted;
+    INT_PTR res = DialogBoxIndirectParamW(
+        hinst, &tpl.hdr, parent_hwnd, OutlineDialogProc, reinterpret_cast<LPARAM>(&state));
+    return (res == IDOK) && state.accepted;
 }
 
 }  // namespace corel_outline

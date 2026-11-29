@@ -67,7 +67,7 @@ enum class MultiObjectMode {
 };
 
 struct OutlineParams {
-    double distance = 3.0;  // In `unit`
+    double distance = 0.5;  // In `unit`
     int unit = 3;           // cdrMillimeter
     BoundaryMode boundary_mode = BoundaryMode::Both;
     InnerDirection inner_direction = InnerDirection::StandardSolid;

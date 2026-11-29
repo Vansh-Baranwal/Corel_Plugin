@@ -116,6 +116,7 @@ private:
 
     // Marquee selection drag state
     bool is_marquee_ = false;
+    bool marquee_pending_ = false;
     bool marquee_moved_ = false;
     bool suppress_next_click_ = false;
     double marquee_start_x_ = 0.0;

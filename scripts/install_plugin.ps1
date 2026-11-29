@@ -49,8 +49,13 @@ function Ensure-IconFile {
             $bmp.SetPixel($x, $y, $(if ($border) { $white } else { $blue }))
         }
     }
-    $bmp.Save($iconPath, [System.Drawing.Imaging.ImageFormat]::Png)
-    $bmp.Dispose()
+    try {
+        $bmp.Save($iconPath, [System.Drawing.Imaging.ImageFormat]::Png)
+    } catch {
+        if (-not (Test-Path $iconPath)) { throw }
+    } finally {
+        $bmp.Dispose()
+    }
     return $iconPath
 }
 
@@ -135,6 +140,26 @@ function Get-UserDrawXslt([string]$iconUri) {
 "@
 }
 
+function Get-BaseShortcutTableXml {
+    $candidates = @(
+        "C:\Program Files\Corel",
+        "C:\Program Files (x86)\Corel"
+    )
+    foreach ($base in $candidates) {
+        if (-not (Test-Path $base)) { continue }
+        $drawUi = Get-ChildItem $base -Directory -Filter "CorelDRAW*" -ErrorAction SilentlyContinue |
+            ForEach-Object { Join-Path $_.FullName "Draw\UIConfig\DrawUI.xml" } |
+            Where-Object { Test-Path $_ } |
+            Select-Object -First 1
+        if ($drawUi) {
+            $raw = [System.IO.File]::ReadAllText($drawUi, [System.Text.Encoding]::UTF8)
+            $m = [regex]::Match($raw, '(?s)<table[^>]*tableID="bc175625-191c-4b95-9053-756e5eee26fe"[^>]*>.*?</table>')
+            if ($m.Success) { return $m.Value }
+        }
+    }
+    return $null
+}
+
 function Patch-UserWorkspaces([string]$iconUri, [switch]$Remove) {
     $corelUserRoot = Join-Path $env:APPDATA "Corel"
     if (-not (Test-Path $corelUserRoot)) { return }
@@ -158,12 +183,15 @@ function Patch-UserWorkspaces([string]$iconUri, [switch]$Remove) {
             $xml = $sr.ReadToEnd()
             $sr.Close()
 
-            # Remove any stale/broken Shape Outline bars and orphan dynamicCommand items
+            # Remove any stale/broken Shape Outline bars, orphan dynamicCommand items, and 1-item shortcut table
             $xml = [regex]::Replace($xml, '<commandBarData[^>]*nonLocalizableName="Shape Outline"[^>]*/>', '')
             $xml = [regex]::Replace($xml, '(?s)<commandBarData[^>]*nonLocalizableName="Shape Outline"[^>]*>.*?</commandBarData>', '')
             $xml = [regex]::Replace($xml, '<itemData[^>]*dynamicCommand="CorelOutlinePlugin\.ShapeOutlineTool"[^>]*/>', '')
             $xml = [regex]::Replace($xml, "<item[^>]*$uiItemGuid[^>]*/>", '')
             $xml = [regex]::Replace($xml, "(?s)<keySequence[^>]*itemRef=`"$uiItemGuid`"[^>]*>.*?</keySequence>", '')
+            # If a previous install created a bare shortcutKeyTables with an empty table, strip it so
+            # CorelDRAW does not override DrawUI.xml's built-in shortcuts (Ctrl+C, Ctrl+V, etc.).
+            $xml = [regex]::Replace($xml, '<shortcutKeyTables>\s*<table[^>]*tableID="bc175625-191c-4b95-9053-756e5eee26fe"[^>]*>\s*</table>\s*</shortcutKeyTables>', '')
 
             if (-not $Remove) {
                 $itemData = "<itemData guid=`"$uiItemGuid`" dynamicCommand=`"$pluginCmd`" dynamicCategory=`"$pluginCat`" userCaption=`"Shape Outline`" icon=`"$iconUri`"/>"
@@ -183,15 +211,22 @@ function Patch-UserWorkspaces([string]$iconUri, [switch]$Remove) {
                 $barXml = "<commandBarData guid=`"$shapeBarGuid`" type=`"toolbar`" nonLocalizableName=`"Shape Outline`" userCaption=`"Shape Outline`" userCreated=`"true`"><toolbar type=`"toolbar`" dock=`"fill`" itemFace=`"notSet`"><item guidRef=`"$uiItemGuid`"/></toolbar></commandBarData>"
                 $xml = $xml.Replace("</commandBars>", "$barXml</commandBars>")
 
-                # Register Ctrl+Alt+C keyboard shortcut
+                # Seed the full default shortcut table from DrawUI.xml if _default.cdws doesn't have one yet,
+                # then append Ctrl+Alt+C so all built-in shortcuts (Ctrl+C, Ctrl+V, F2, F3, etc.) stay intact.
                 $keySeq = "<keySequence itemRef=`"$uiItemGuid`"><key ctrl=`"true`" alt=`"true`">c</key></keySequence>"
                 $tableId = "bc175625-191c-4b95-9053-756e5eee26fe"
                 if ($xml -match "<table[^>]*tableID=`"$tableId`"[^>]*>") {
                     $xml = $xml.Replace("</table>", "$keySeq</table>")
-                } elseif ($xml -match "</shortcutKeyTables>") {
-                    $xml = $xml.Replace("</shortcutKeyTables>", "<table tableID=`"$tableId`">$keySeq</table></shortcutKeyTables>")
-                } elseif ($xml -match "</uiConfig>") {
-                    $xml = $xml.Replace("</uiConfig>", "<shortcutKeyTables><table tableID=`"$tableId`">$keySeq</table></shortcutKeyTables></uiConfig>")
+                } else {
+                    $baseTable = Get-BaseShortcutTableXml
+                    if ($baseTable) {
+                        $patchedTable = $baseTable.Replace("</table>", "$keySeq</table>")
+                        if ($xml -match "</shortcutKeyTables>") {
+                            $xml = $xml.Replace("</shortcutKeyTables>", "$patchedTable</shortcutKeyTables>")
+                        } elseif ($xml -match "</uiConfig>") {
+                            $xml = $xml.Replace("</uiConfig>", "<shortcutKeyTables>$patchedTable</shortcutKeyTables></uiConfig>")
+                        }
+                    }
                 }
             }
 
