@@ -1,0 +1,58 @@
+name: Release ShapeOutlinePlugin
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  build-and-release:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup MSVC x64
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+
+      - name: Build x64 CPG & run unit tests
+        shell: cmd
+        run: |
+          mkdir build\x64 build\test dist\x64
+          cl /nologo /std:c++17 /O2 /W4 /EHsc /MT /DUNICODE /D_UNICODE /LD src\plugin_main.cpp src\outline_tool_state.cpp src\boundary_engine.cpp src\outline_dialog.cpp /Fe:dist\x64\ShapeOutlinePlugin.cpg /Fo:build\x64\ /link /DEF:src\plugin.def ole32.lib oleaut32.lib user32.lib gdi32.lib gdiplus.lib comctl32.lib
+          cl /nologo /std:c++17 /O2 /W4 /EHsc /MT /DUNICODE /D_UNICODE tests\test_geometry.cpp /Fe:build\test_geometry.exe /Fo:build\test\
+          build\test_geometry.exe
+
+      - name: Setup MSVC x86
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x86
+
+      - name: Build x86 CPG
+        shell: cmd
+        run: |
+          mkdir build\x86 dist\x86
+          cl /nologo /std:c++17 /O2 /W4 /EHsc /MT /DUNICODE /D_UNICODE /LD src\plugin_main.cpp src\outline_tool_state.cpp src\boundary_engine.cpp src\outline_dialog.cpp /Fe:dist\x86\ShapeOutlinePlugin.cpg /Fo:build\x86\ /link /DEF:src\plugin.def ole32.lib oleaut32.lib user32.lib gdi32.lib gdiplus.lib comctl32.lib
+
+      - name: Package release ZIP
+        shell: pwsh
+        run: |
+          $tag = "${{ github.ref_name }}"
+          $zipName = "ShapeOutlinePlugin-$tag.zip"
+          New-Item -ItemType Directory -Force -Path "release_stage\dist\x64", "release_stage\dist\x86", "release_stage\scripts" | Out-Null
+          Copy-Item "dist\x64\ShapeOutlinePlugin.cpg" "release_stage\dist\x64\"
+          Copy-Item "dist\x86\ShapeOutlinePlugin.cpg" "release_stage\dist\x86\"
+          Copy-Item "scripts\install_plugin.ps1" "release_stage\scripts\"
+          Copy-Item "README.md" "release_stage\"
+          Compress-Archive -Path "release_stage\*" -DestinationPath $zipName -Force
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: ShapeOutlinePlugin-${{ github.ref_name }}.zip
+          generate_release_notes: true
