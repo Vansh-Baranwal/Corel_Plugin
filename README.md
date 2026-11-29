@@ -24,7 +24,13 @@ powershell -ExecutionPolicy Bypass -File tests\test_com_live.ps1
 ```
 
 ## Installation (Administrator PowerShell)
+Close CorelDRAW completely, then run:
 ```powershell
 powershell -ExecutionPolicy Bypass -File scripts\install_plugin.ps1
 ```
-Copies `ShapeOutlinePlugin.cpg` into `Draw\Plugins64` (x64) and/or `Draw\Plugins` (x86) for all detected CorelDRAW installations.
+Optional switches:
+- `-ForceCloseCorel`: closes running `CorelDRW.exe` instances before copying binaries.
+- `-WorkspaceOnly`: updates `%LOCALAPPDATA%\CorelOutlinePlugin\ShapeOutlineIcon.png` and user `_default.cdws` toolbar entries without touching `Program Files`.
+- `-Uninstall`: removes installed `.cpg`, `Addons\ShapeOutline`, and workspace entries.
+
+This installs `ShapeOutlinePlugin.cpg` into `Draw\Plugins64` / `Draw\Plugins`, deploys `Addons\ShapeOutline\UserDraw.xslt` on CorelDRAW X7+, and registers the **Shape Outline** button on the **Standard** toolbar (next to **New**) and **Window → Toolbars → Shape Outline**.

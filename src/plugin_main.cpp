@@ -77,19 +77,19 @@ public:
         UINT*) override {
         switch (dispIdMember) {
         case kDispAppOnPluginCommand: {
-            if (pDispParams && pDispParams->cArgs >= 1 && pDispParams->rgvarg[0].vt == VT_BSTR &&
-                pDispParams->rgvarg[0].bstrVal &&
-                wcscmp(pDispParams->rgvarg[0].bstrVal, kPluginCommandId) == 0) {
-                ActivateOutlineTool();
+            if (pDispParams && pDispParams->cArgs >= 1) {
+                const std::wstring cmd = VariantToWString(pDispParams->rgvarg[0]);
+                if (cmd == kPluginCommandId) {
+                    ActivateOutlineTool();
+                }
             }
             return S_OK;
         }
         case kDispAppOnUpdatePluginCommand: {
             // Args in reverse order: [2]=CommandID (BSTR), [1]=Enabled (VARIANT_BOOL*), [0]=Checked (LONG*)
             if (pDispParams && pDispParams->cArgs >= 3) {
-                const VARIANT& v_cmd = pDispParams->rgvarg[2];
-                if (v_cmd.vt == VT_BSTR && v_cmd.bstrVal &&
-                    wcscmp(v_cmd.bstrVal, kPluginCommandId) == 0) {
+                const std::wstring cmd = VariantToWString(pDispParams->rgvarg[2]);
+                if (cmd == kPluginCommandId) {
                     const bool has_doc = app_ && GetDispatchProp(app_.Get(), L"ActiveDocument");
                     auto set_out_bool = [](const VARIANT& v, bool val) {
                         VARIANT_BOOL vb = val ? VARIANT_TRUE : VARIANT_FALSE;
@@ -195,11 +195,35 @@ public:
     }
 
 private:
+    static std::wstring VariantToWString(const VARIANT& v) {
+        const VARIANT* src = &v;
+        if (v.vt == (VT_VARIANT | VT_BYREF) && v.pvarVal) {
+            src = v.pvarVal;
+        }
+        if (src->vt == VT_BSTR && src->bstrVal) {
+            return std::wstring(src->bstrVal, SysStringLen(src->bstrVal));
+        }
+        if (src->vt == (VT_BSTR | VT_BYREF) && src->pbstrVal && *src->pbstrVal) {
+            return std::wstring(*src->pbstrVal, SysStringLen(*src->pbstrVal));
+        }
+        return {};
+    }
+
     std::wstring EnsureIconFile() {
-        wchar_t temp_dir[MAX_PATH]{};
-        DWORD len = GetTempPathW(MAX_PATH, temp_dir);
-        if (len == 0 || len >= MAX_PATH) return {};
-        std::wstring path = std::wstring(temp_dir) + L"CorelShapeOutlineIcon.png";
+        std::wstring dir;
+        wchar_t local_app[MAX_PATH]{};
+        const DWORD env_len = GetEnvironmentVariableW(L"LOCALAPPDATA", local_app, MAX_PATH);
+        if (env_len > 0 && env_len < MAX_PATH) {
+            dir = std::wstring(local_app) + L"\\CorelOutlinePlugin";
+            CreateDirectoryW(dir.c_str(), nullptr);
+        } else {
+            wchar_t temp_dir[MAX_PATH]{};
+            DWORD len = GetTempPathW(MAX_PATH, temp_dir);
+            if (len == 0 || len >= MAX_PATH) return {};
+            dir = temp_dir;
+            if (!dir.empty() && dir.back() == L'\\') dir.pop_back();
+        }
+        std::wstring path = dir + L"\\ShapeOutlineIcon.png";
 
         // Build a 32x32 32-bit ARGB icon: dark inner ring + blue outer outline + drag handle
         constexpr int W = 32;
@@ -248,52 +272,74 @@ private:
         return path;
     }
 
-    void AddButtonToBar(IDispatch* bar, const std::wstring& icon_path) {
+    static void ApplyButtonMetadata(IDispatch* ctrl, const std::wstring& icon_path) {
+        if (!ctrl) return;
+        PutProp(ctrl, L"Caption", Variant::FromString(kPluginCommandCaption));
+        PutProp(ctrl, L"ToolTipText", Variant::FromString(kPluginCommandTooltip));
+        PutProp(ctrl, L"DescriptionText", Variant::FromString(kPluginCommandId));
+        PutProp(ctrl, L"Visible", Variant::FromBool(true));
+        if (!icon_path.empty()) {
+            if (FAILED(CallMethod(ctrl, L"SetIcon2", {Variant::FromString(icon_path)}))) {
+                CallMethod(ctrl, L"SetCustomIcon", {Variant::FromString(icon_path)});
+            }
+        }
+    }
+
+    static IDispatch* FindPluginControl(IDispatch* controls, ComPtr<IDispatch>* out_holder) {
+        if (!controls) return nullptr;
+        const int count = GetIntProp(controls, L"Count", 0);
+        for (int i = 1; i <= count; ++i) {
+            Variant ctrl_v;
+            if (SUCCEEDED(GetIndexedProp(controls, L"Item", Variant::FromInt(i), &ctrl_v)) &&
+                ctrl_v.ToDispatch()) {
+                ComPtr<IDispatch> c = ctrl_v.ToDispatch();
+                const std::wstring id = GetStringProp(c.Get(), L"ID");
+                const std::wstring cap = GetStringProp(c.Get(), L"Caption");
+                const std::wstring desc = GetStringProp(c.Get(), L"DescriptionText");
+                if (_wcsicmp(id.c_str(), kUiItemGuid) == 0 ||
+                    cap == kPluginCommandCaption ||
+                    desc == kPluginCommandId) {
+                    if (out_holder) *out_holder = c;
+                    return out_holder ? out_holder->Get() : nullptr;
+                }
+            }
+        }
+        return nullptr;
+    }
+
+    void AddButtonToBar(IDispatch* bar, const std::wstring& icon_path, bool allow_create) {
         if (!bar) return;
         ComPtr<IDispatch> controls = GetDispatchProp(bar, L"Controls");
         if (!controls) return;
 
-        const int count = GetIntProp(controls.Get(), L"Count", 0);
-        for (int i = 1; i <= count; ++i) {
-            Variant ctrl_v;
-            if (SUCCEEDED(GetIndexedProp(controls.Get(), L"Item", Variant::FromInt(i), &ctrl_v)) &&
-                ctrl_v.ToDispatch()) {
-                IDispatch* c = ctrl_v.ToDispatch().Get();
-                const std::wstring cap = GetStringProp(c, L"Caption");
-                const std::wstring desc = GetStringProp(c, L"DescriptionText");
-                if (cap == kPluginCommandCaption || desc == kPluginCommandId) {
-                    if (!icon_path.empty()) {
-                        if (FAILED(CallMethod(c, L"SetIcon2", {Variant::FromString(icon_path)}))) {
-                            CallMethod(c, L"SetCustomIcon", {Variant::FromString(icon_path)});
-                        }
-                    }
-                    return;
-                }
-            }
+        ComPtr<IDispatch> existing;
+        if (FindPluginControl(controls.Get(), &existing)) {
+            ApplyButtonMetadata(existing.Get(), icon_path);
+            return;
         }
+        if (!allow_create) return;
 
+        const int count = GetIntProp(controls.Get(), L"Count", 0);
+        const int insert_index = (count >= 1) ? 2 : 1;
         Variant btn_v;
-        if (SUCCEEDED(CallMethod(
-                controls.Get(),
-                L"AddCustomButton",
-                {
-                    Variant::FromString(kCmdCategoryPlugins),
-                    Variant::FromString(kPluginCommandId),
-                    Variant::FromInt(0),
-                    Variant::FromBool(true),
-                },
-                &btn_v)) &&
-            btn_v.ToDispatch()) {
-            ComPtr<IDispatch> btn = btn_v.ToDispatch();
-            PutProp(btn.Get(), L"Caption", Variant::FromString(kPluginCommandCaption));
-            PutProp(btn.Get(), L"ToolTipText", Variant::FromString(kPluginCommandTooltip));
-            PutProp(btn.Get(), L"DescriptionText", Variant::FromString(kPluginCommandId));
-            PutProp(btn.Get(), L"Visible", Variant::FromBool(true));
-            if (!icon_path.empty()) {
-                if (FAILED(CallMethod(btn.Get(), L"SetIcon2", {Variant::FromString(icon_path)}))) {
-                    CallMethod(btn.Get(), L"SetCustomIcon", {Variant::FromString(icon_path)});
-                }
-            }
+        CallMethod(
+            controls.Get(),
+            L"AddCustomButton",
+            {
+                Variant::FromString(kCmdCategoryPlugins),
+                Variant::FromString(kPluginCommandId),
+                Variant::FromInt(insert_index),
+                Variant::FromBool(true),
+            },
+            &btn_v);
+
+        // Rescan Controls rather than trusting AddCustomButton's returned COM object (CorelDRAW
+        // returns an adjacent control when Index > 0).
+        ComPtr<IDispatch> inserted;
+        if (FindPluginControl(controls.Get(), &inserted)) {
+            ApplyButtonMetadata(inserted.Get(), icon_path);
+        } else if (btn_v.ToDispatch()) {
+            ApplyButtonMetadata(btn_v.ToDispatch().Get(), icon_path);
         }
     }
 
@@ -301,23 +347,25 @@ private:
         ComPtr<IDispatch> bars = GetDispatchProp(app_.Get(), L"CommandBars");
         if (!bars) return;
         const std::wstring icon_path = EnsureIconFile();
+        const int ver_major = GetIntProp(app_.Get(), L"VersionMajor", 16);
+        const bool legacy_com_ui = (ver_major > 0 && ver_major <= 16);
 
-        // 1. Place button on the docked Standard toolbar (with PNG icon) for clean one-click access
+        // 1. Place/refresh button on the docked Standard toolbar
         Variant sbar_v;
         if (SUCCEEDED(GetIndexedProp(bars.Get(), L"Item", Variant::FromString(L"Standard"), &sbar_v)) &&
             sbar_v.ToDispatch()) {
-            AddButtonToBar(sbar_v.ToDispatch().Get(), icon_path);
+            AddButtonToBar(sbar_v.ToDispatch().Get(), icon_path, legacy_com_ui);
         }
 
-        // 2. Register optional "Shape Outline" toolbar in Window -> Toolbars (hidden by default so
-        // it never floats over the Welcome Screen on startup)
+        // 2. Refresh optional "Shape Outline" toolbar if already configured (from installer XML
+        // on X7+ or legacy COM on X6); avoid creating an empty floating box on X7+.
         ComPtr<IDispatch> dedicated_bar;
         Variant dbar_v;
         if (SUCCEEDED(GetIndexedProp(
                 bars.Get(), L"Item", Variant::FromString(kPluginCommandCaption), &dbar_v))) {
             dedicated_bar = dbar_v.ToDispatch();
         }
-        if (!dedicated_bar) {
+        if (!dedicated_bar && legacy_com_ui) {
             Variant added_v;
             if (SUCCEEDED(CallMethod(
                     bars.Get(),
@@ -332,8 +380,10 @@ private:
             }
         }
         if (dedicated_bar) {
-            AddButtonToBar(dedicated_bar.Get(), icon_path);
-            PutProp(dedicated_bar.Get(), L"Visible", Variant::FromBool(false));
+            AddButtonToBar(dedicated_bar.Get(), icon_path, legacy_com_ui);
+            if (legacy_com_ui) {
+                PutProp(dedicated_bar.Get(), L"Visible", Variant::FromBool(false));
+            }
         }
     }
 

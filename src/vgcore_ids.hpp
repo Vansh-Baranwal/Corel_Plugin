@@ -29,6 +29,7 @@ inline constexpr wchar_t kPluginCommandTooltip[] =
 inline constexpr wchar_t kToolStateGuid[] = L"8D74C3A2-4B19-4F55-9A61-3E0F2A7C91B0";
 inline constexpr wchar_t kToolStateName[] = L"ShapeOutlineTool";
 inline constexpr wchar_t kCmdCategoryPlugins[] = L"ab489730-8791-45d2-a825-b78bbe0d6a5d";
+inline constexpr wchar_t kUiItemGuid[] = L"9e4f8c1a-7b2d-4c3e-8f1a-0d5b9a6c7e22";
 
 // Shape.Properties persistence keys
 inline constexpr wchar_t kPropMetaKey[] = L"ShapeOutlinePlugin_Meta_v1";

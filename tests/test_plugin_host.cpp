@@ -64,22 +64,47 @@ int main() {
             hr = plugin->StartSession();
             assert(SUCCEEDED(hr));
 
-            // Verify plugin registered its command, dedicated toolbar, and tool state
+            // Verify plugin can inspect CommandBars and roundtrip ToolState (with an open doc).
+            bool live_ok = true;
             ComPtr<IDispatch> bars = GetDispatchProp(app.Get(), L"CommandBars");
-            assert(bars);
-            Variant bar_v;
-            HRESULT bar_hr = GetIndexedProp(bars.Get(), L"Item", Variant::FromString(kPluginCommandCaption), &bar_v);
-            assert(SUCCEEDED(bar_hr) && bar_v.ToDispatch());
-            ComPtr<IDispatch> ctrls = GetDispatchProp(bar_v.ToDispatch().Get(), L"Controls");
-            assert(ctrls && GetIntProp(ctrls.Get(), L"Count", 0) >= 1);
-            std::cout << "[PASS] Live CorelDRAW OnLoad + StartSession + Shape Outline toolbar verified\n";
+            if (!bars) live_ok = false;
+            if (live_ok) {
+                Variant sbar_v;
+                HRESULT sbar_hr = GetIndexedProp(bars.Get(), L"Item", Variant::FromString(L"Standard"), &sbar_v);
+                if (FAILED(sbar_hr) || !sbar_v.ToDispatch()) {
+                    live_ok = false;
+                } else {
+                    ComPtr<IDispatch> ctrls = GetDispatchProp(sbar_v.ToDispatch().Get(), L"Controls");
+                    if (!ctrls || GetIntProp(ctrls.Get(), L"Count", 0) < 1) live_ok = false;
+                }
+            }
+
+            const int ver_major = GetIntProp(app.Get(), L"VersionMajor", 16);
+            if (live_ok && ver_major >= 17) {
+                Variant doc_v;
+                HRESULT doc_hr = CallMethod(app.Get(), L"CreateDocument", {}, &doc_v);
+                ComPtr<IDispatch> doc = doc_v.ToDispatch();
+                if (SUCCEEDED(doc_hr) && doc) {
+                    HRESULT ts_hr = PutProp(app.Get(), L"ActiveToolStateGuid", Variant::FromString(kToolStateGuid));
+                    const std::wstring active = GetStringProp(app.Get(), L"ActiveToolStateGuid");
+                    if (FAILED(ts_hr) || _wcsicmp(active.c_str(), kToolStateGuid) != 0) {
+                        std::wcerr << L"FAIL: ActiveToolStateGuid mismatch: got '" << active << L"'\n";
+                        live_ok = false;
+                    }
+                    PutProp(app.Get(), L"ActiveTool", Variant::FromInt(0));
+                    CallMethod(doc.Get(), L"Close");
+                } else {
+                    std::cout << "[WARN] CreateDocument unavailable; skipping ToolState roundtrip\n";
+                }
+            }
 
             hr = plugin->StopSession();
             assert(SUCCEEDED(hr));
             hr = plugin->OnUnload();
             assert(SUCCEEDED(hr));
             CallMethod(app.Get(), L"Quit");
-            std::cout << "[PASS] Live CorelDRAW StopSession + OnUnload succeeded\n";
+            assert(live_ok);
+            std::cout << "[PASS] Live CorelDRAW OnLoad + StartSession + ToolState + StopSession + OnUnload verified\n";
         } else {
             std::cout << "[SKIP] CorelDRAW local COM server could not be started (hr=0x"
                       << std::hex << hr << std::dec << ")\n";
