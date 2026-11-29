@@ -45,6 +45,9 @@ int MapCornerType(CornerChoice c) {
 void CollectShapeCurves(IDispatch* doc, IDispatch* shape, IDispatch* target_curve) {
     if (!shape || !target_curve) return;
     const int type = GetIntProp(shape, L"Type", cdrNoShape);
+    if (type == cdrNoShape || type == cdrBitmapShape || type == cdrGuidelineShape) {
+        return;
+    }
     if (type == cdrGroupShape || type == cdrSelectionShape) {
         ComPtr<IDispatch> children = GetDispatchProp(shape, L"Shapes");
         if (!children) return;
@@ -72,9 +75,8 @@ void CollectShapeCurves(IDispatch* doc, IDispatch* shape, IDispatch* target_curv
         }
     }
 
-    // Text (Artistic/Paragraph) & some live effect shapes expose 0 SubPaths on DisplayCurve;
-    // duplicate + ConvertToCurves on a temporary copy and delete immediately.
-    if (doc) {
+    // Only duplicate + ConvertToCurves on Text shapes (never Bitmaps/Guidelines/OLE)
+    if (doc && type == cdrTextShape) {
         Variant dup_v;
         if (SUCCEEDED(CallMethod(shape, L"Duplicate", {}, &dup_v)) && dup_v.ToDispatch()) {
             ComPtr<IDispatch> dup = dup_v.ToDispatch();
@@ -771,89 +773,94 @@ bool FinalizeOutlineShapeFromExtracted(
     const OutlineParams& params,
     const wchar_t* undo_label,
     GeneratedOutlineResult* out) {
-    OptimizationGuard opt(app);
-    CallMethod(doc, L"BeginCommandGroup", {Variant::FromString(undo_label)});
-
-    std::wstring err;
-    ComPtr<IDispatch> offset_curve = BuildOffsetCurve(app, doc, extracted, params, &err);
-    if (!offset_curve) {
-        CallMethod(doc, L"EndCommandGroup");
-        out->error_message = err.empty() ? L"Failed to compute shape outline." : err;
-        return false;
-    }
-
-    ComPtr<IDispatch> layer = GetDispatchProp(ref_shape, L"Layer");
-    if (!layer) layer = GetDispatchProp(doc, L"ActiveLayer");
-    if (!layer) {
-        CallMethod(doc, L"EndCommandGroup");
-        out->error_message = L"No active layer available.";
-        return false;
-    }
-
-    Variant new_shape_v;
-    if (FAILED(CallMethod(layer.Get(), L"CreateCurve", {Variant::FromDispatch(offset_curve.Get())}, &new_shape_v))) {
-        CallMethod(doc, L"EndCommandGroup");
-        out->error_message = L"Failed to create outline shape on layer.";
-        return false;
-    }
-    ComPtr<IDispatch> new_shape = new_shape_v.ToDispatch();
-    if (!new_shape) {
-        CallMethod(doc, L"EndCommandGroup");
-        out->error_message = L"Created outline shape reference was null.";
-        return false;
-    }
-
-    // Ensure outline-only appearance (No Fill + crisp stroke)
-    ComPtr<IDispatch> fill = GetDispatchProp(new_shape.Get(), L"Fill");
-    if (fill) CallMethod(fill.Get(), L"ApplyNoFill");
-
-    ComPtr<IDispatch> outline = GetDispatchProp(new_shape.Get(), L"Outline");
-    if (outline) {
-        const int doc_unit = GetIntProp(doc, L"Unit", cdrInch);
-        const double stroke_doc = AppConvertUnits(app, params.outline_width_pt, cdrPoint, doc_unit);
-        PutProp(outline.Get(), L"Type", Variant::FromInt(cdrOutline));
-        PutProp(outline.Get(), L"Width", Variant::FromDouble(stroke_doc));
-
-        // Inherit source outline color if source has one; else use black
-        ComPtr<IDispatch> src_outline = GetDispatchProp(ref_shape, L"Outline");
-        bool copied_color = false;
-        if (src_outline && GetIntProp(src_outline.Get(), L"Type", cdrNoOutline) != cdrNoOutline) {
-            ComPtr<IDispatch> src_clr = GetDispatchProp(src_outline.Get(), L"Color");
-            if (src_clr) {
-                PutProp(outline.Get(), L"Color", Variant::FromDispatch(src_clr.Get()));
-                copied_color = true;
-            }
-        }
-        if (!copied_color) {
-            Variant clr_v;
-            if (SUCCEEDED(CallMethod(
-                    app, L"CreateRGBColor",
-                    {Variant::FromInt(0), Variant::FromInt(0), Variant::FromInt(0)}, &clr_v))) {
-                PutProp(outline.Get(), L"Color", clr_v);
-            }
-        }
-    }
-
-    // Place new outline shape directly above the source object
-    CallMethod(new_shape.Get(), L"OrderFrontOf", {Variant::FromDispatch(ref_shape)});
-    PutProp(new_shape.Get(), L"Name", Variant::FromString(L"Shape Outline"));
-
+    ComPtr<IDispatch> new_shape;
+    ComPtr<IDispatch> offset_curve;
     OutlineMetadata meta;
-    meta.source_static_id = GetIntProp(ref_shape, L"StaticID", 0);
-    meta.distance = params.distance;
-    meta.unit = params.unit;
-    meta.boundary_mode = params.boundary_mode;
-    meta.inner_direction = params.inner_direction;
-    meta.corner_choice = params.corner_choice;
-    meta.outline_width_pt = params.outline_width_pt;
-    ComputeCurveHandleAnchor(
-        doc, offset_curve.Get(), &meta.anchor_x, &meta.anchor_y, &meta.normal_x, &meta.normal_y);
-    GetShapeBBoxCenter(ref_shape, &meta.base_center_x, &meta.base_center_y);
-    GetShapeBBoxCenter(new_shape.Get(), &meta.current_center_x, &meta.current_center_y);
+    {
+        OptimizationGuard opt(app);
+        CallMethod(doc, L"BeginCommandGroup", {Variant::FromString(undo_label)});
 
-    WriteOutlineMetadata(new_shape.Get(), meta, extracted.full_curve.Get());
+        std::wstring err;
+        offset_curve = BuildOffsetCurve(app, doc, extracted, params, &err);
+        if (!offset_curve) {
+            CallMethod(doc, L"EndCommandGroup");
+            out->error_message = err.empty() ? L"Failed to compute shape outline." : err;
+            return false;
+        }
 
-    CallMethod(doc, L"EndCommandGroup");
+        ComPtr<IDispatch> layer = GetDispatchProp(ref_shape, L"Layer");
+        if (!layer) layer = GetDispatchProp(doc, L"ActiveLayer");
+        if (!layer) {
+            CallMethod(doc, L"EndCommandGroup");
+            out->error_message = L"No active layer available.";
+            return false;
+        }
+
+        Variant new_shape_v;
+        if (FAILED(CallMethod(layer.Get(), L"CreateCurve", {Variant::FromDispatch(offset_curve.Get())}, &new_shape_v))) {
+            CallMethod(doc, L"EndCommandGroup");
+            out->error_message = L"Failed to create outline shape on layer.";
+            return false;
+        }
+        new_shape = new_shape_v.ToDispatch();
+        if (!new_shape) {
+            CallMethod(doc, L"EndCommandGroup");
+            out->error_message = L"Created outline shape reference was null.";
+            return false;
+        }
+
+        // Ensure outline-only appearance (No Fill + crisp stroke)
+        ComPtr<IDispatch> fill = GetDispatchProp(new_shape.Get(), L"Fill");
+        if (fill) CallMethod(fill.Get(), L"ApplyNoFill");
+
+        ComPtr<IDispatch> outline = GetDispatchProp(new_shape.Get(), L"Outline");
+        if (outline) {
+            const int doc_unit = GetIntProp(doc, L"Unit", cdrInch);
+            const double stroke_doc = AppConvertUnits(app, params.outline_width_pt, cdrPoint, doc_unit);
+            PutProp(outline.Get(), L"Type", Variant::FromInt(cdrOutline));
+            PutProp(outline.Get(), L"Width", Variant::FromDouble(stroke_doc));
+
+            // Inherit source outline color if source has one; else use black
+            ComPtr<IDispatch> src_outline = GetDispatchProp(ref_shape, L"Outline");
+            bool copied_color = false;
+            if (src_outline && GetIntProp(src_outline.Get(), L"Type", cdrNoOutline) != cdrNoOutline) {
+                ComPtr<IDispatch> src_clr = GetDispatchProp(src_outline.Get(), L"Color");
+                if (src_clr) {
+                    PutProp(outline.Get(), L"Color", Variant::FromDispatch(src_clr.Get()));
+                    copied_color = true;
+                }
+            }
+            if (!copied_color) {
+                Variant clr_v;
+                if (SUCCEEDED(CallMethod(
+                        app, L"CreateRGBColor",
+                        {Variant::FromInt(0), Variant::FromInt(0), Variant::FromInt(0)}, &clr_v))) {
+                    PutProp(outline.Get(), L"Color", clr_v);
+                }
+            }
+        }
+
+        // Place new outline shape directly above the source object
+        CallMethod(new_shape.Get(), L"OrderFrontOf", {Variant::FromDispatch(ref_shape)});
+        PutProp(new_shape.Get(), L"Name", Variant::FromString(L"Shape Outline"));
+
+        meta.source_static_id = GetIntProp(ref_shape, L"StaticID", 0);
+        meta.distance = params.distance;
+        meta.unit = params.unit;
+        meta.boundary_mode = params.boundary_mode;
+        meta.inner_direction = params.inner_direction;
+        meta.corner_choice = params.corner_choice;
+        meta.outline_width_pt = params.outline_width_pt;
+        ComputeCurveHandleAnchor(
+            doc, offset_curve.Get(), &meta.anchor_x, &meta.anchor_y, &meta.normal_x, &meta.normal_y);
+        GetShapeBBoxCenter(ref_shape, &meta.base_center_x, &meta.base_center_y);
+        GetShapeBBoxCenter(new_shape.Get(), &meta.current_center_x, &meta.current_center_y);
+
+        WriteOutlineMetadata(new_shape.Get(), meta, extracted.full_curve.Get());
+        CallMethod(doc, L"EndCommandGroup");
+    }
+
+    // Select after OptimizationGuard restores EventsEnabled=true
     CallMethod(new_shape.Get(), L"CreateSelection");
 
     out->outline_shape = new_shape;
@@ -926,12 +933,19 @@ bool ExtractCommonMergedBoundary(
         if (!welded_shape) {
             welded_shape = tmp_sh;
         } else {
+            // Pass LeaveSource=true, LeaveTarget=true so neither shape becomes a dangling
+            // deleted COM object if Weld fails on open/degenerate curves.
             Variant w_v;
-            if (SUCCEEDED(CallMethod(welded_shape.Get(), L"Weld", {Variant::FromDispatch(tmp_sh.Get())}, &w_v)) &&
+            if (SUCCEEDED(CallMethod(
+                    welded_shape.Get(),
+                    L"Weld",
+                    {Variant::FromDispatch(tmp_sh.Get()), Variant::FromBool(true), Variant::FromBool(true)},
+                    &w_v)) &&
                 w_v.ToDispatch()) {
+                CallMethod(welded_shape.Get(), L"Delete");
+                CallMethod(tmp_sh.Get(), L"Delete");
                 welded_shape = w_v.ToDispatch();
             } else {
-                // Fallback if Weld fails (e.g. open path): append curve into welded_shape
                 ComPtr<IDispatch> wcrv = GetDispatchProp(welded_shape.Get(), L"Curve");
                 if (wcrv) {
                     CallMethod(wcrv.Get(), L"AppendCurve", {Variant::FromDispatch(crv.Get())});

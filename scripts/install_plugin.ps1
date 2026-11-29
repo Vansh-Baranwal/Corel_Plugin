@@ -120,6 +120,17 @@ function Get-UserDrawXslt([string]$iconUri) {
       </xsl:if>
     </xsl:copy>
   </xsl:template>
+
+  <xsl:template match="//shortcutKeyTables/table[@tableID='bc175625-191c-4b95-9053-756e5eee26fe']">
+    <xsl:copy>
+      <xsl:apply-templates select="node()|@*"/>
+      <xsl:if test="not(./keySequence[@itemRef='$uiItemGuid'])">
+        <keySequence itemRef="$uiItemGuid">
+          <key ctrl="true" alt="true">c</key>
+        </keySequence>
+      </xsl:if>
+    </xsl:copy>
+  </xsl:template>
 </xsl:stylesheet>
 "@
 }
@@ -152,6 +163,7 @@ function Patch-UserWorkspaces([string]$iconUri, [switch]$Remove) {
             $xml = [regex]::Replace($xml, '(?s)<commandBarData[^>]*nonLocalizableName="Shape Outline"[^>]*>.*?</commandBarData>', '')
             $xml = [regex]::Replace($xml, '<itemData[^>]*dynamicCommand="CorelOutlinePlugin\.ShapeOutlineTool"[^>]*/>', '')
             $xml = [regex]::Replace($xml, "<item[^>]*$uiItemGuid[^>]*/>", '')
+            $xml = [regex]::Replace($xml, "(?s)<keySequence[^>]*itemRef=`"$uiItemGuid`"[^>]*>.*?</keySequence>", '')
 
             if (-not $Remove) {
                 $itemData = "<itemData guid=`"$uiItemGuid`" dynamicCommand=`"$pluginCmd`" dynamicCategory=`"$pluginCat`" userCaption=`"Shape Outline`" icon=`"$iconUri`"/>"
@@ -170,6 +182,17 @@ function Patch-UserWorkspaces([string]$iconUri, [switch]$Remove) {
                 # Also populate a clean "Shape Outline" toolbar so Window -> Toolbars -> Shape Outline is never empty
                 $barXml = "<commandBarData guid=`"$shapeBarGuid`" type=`"toolbar`" nonLocalizableName=`"Shape Outline`" userCaption=`"Shape Outline`" userCreated=`"true`"><toolbar type=`"toolbar`" dock=`"fill`" itemFace=`"notSet`"><item guidRef=`"$uiItemGuid`"/></toolbar></commandBarData>"
                 $xml = $xml.Replace("</commandBars>", "$barXml</commandBars>")
+
+                # Register Ctrl+Alt+C keyboard shortcut
+                $keySeq = "<keySequence itemRef=`"$uiItemGuid`"><key ctrl=`"true`" alt=`"true`">c</key></keySequence>"
+                $tableId = "bc175625-191c-4b95-9053-756e5eee26fe"
+                if ($xml -match "<table[^>]*tableID=`"$tableId`"[^>]*>") {
+                    $xml = $xml.Replace("</table>", "$keySeq</table>")
+                } elseif ($xml -match "</shortcutKeyTables>") {
+                    $xml = $xml.Replace("</shortcutKeyTables>", "<table tableID=`"$tableId`">$keySeq</table></shortcutKeyTables>")
+                } elseif ($xml -match "</uiConfig>") {
+                    $xml = $xml.Replace("</uiConfig>", "<shortcutKeyTables><table tableID=`"$tableId`">$keySeq</table></shortcutKeyTables></uiConfig>")
+                }
             }
 
             $entry.Delete()

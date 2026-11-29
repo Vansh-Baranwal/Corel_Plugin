@@ -218,16 +218,20 @@ HRESULT __stdcall OutlineToolState::Invoke(
 }
 
 HWND OutlineToolState::GetMainWindowHandle() const {
-    if (!app_) return nullptr;
-    ComPtr<IDispatch> win = GetDispatchProp(app_.Get(), L"ActiveWindow");
-    if (win) {
-        int h = GetIntProp(win.Get(), L"Handle", 0);
-        if (h != 0) return reinterpret_cast<HWND>(static_cast<INT_PTR>(h));
-    }
+    if (!app_) return GetActiveWindow();
     ComPtr<IDispatch> app_win = GetDispatchProp(app_.Get(), L"AppWindow");
     if (app_win) {
         int h = GetIntProp(app_win.Get(), L"Handle", 0);
         if (h != 0) return reinterpret_cast<HWND>(static_cast<INT_PTR>(h));
+    }
+    ComPtr<IDispatch> win = GetDispatchProp(app_.Get(), L"ActiveWindow");
+    if (win) {
+        int h = GetIntProp(win.Get(), L"Handle", 0);
+        if (h != 0) {
+            HWND hwnd = reinterpret_cast<HWND>(static_cast<INT_PTR>(h));
+            HWND root = GetAncestor(hwnd, GA_ROOT);
+            return root ? root : hwnd;
+        }
     }
     return GetActiveWindow();
 }
@@ -472,9 +476,13 @@ HRESULT __stdcall OutlineToolState::OnStartState(IDispatch* StateAttributes) {
 }
 
 HRESULT __stdcall OutlineToolState::OnExitState() {
+    ComPtr<OutlineToolState> self_guard(this, true);
     EndDrag(false);
-    is_marquee_ = false;
-    marquee_moved_ = false;
+    if (is_marquee_) {
+        is_marquee_ = false;
+        marquee_moved_ = false;
+        if (attrs_) CallMethod(attrs_.Get(), L"ReleaseMouse");
+    }
     if (marquee_curve_) CallMethod(marquee_curve_.Get(), L"Hide");
     HideDragOverlays();
     ClearHandles();
@@ -487,6 +495,7 @@ HRESULT __stdcall OutlineToolState::OnExitState() {
 }
 
 HRESULT __stdcall OutlineToolState::OnMouseMove(IDispatch* pt) {
+    ComPtr<OutlineToolState> self_guard(this, true);
     if (!pt || !app_) return S_OK;
     const double x = GetDoubleProp(pt, L"x", 0.0);
     const double y = GetDoubleProp(pt, L"y", 0.0);
@@ -505,13 +514,14 @@ HRESULT __stdcall OutlineToolState::OnMouseMove(IDispatch* pt) {
         if (std::hypot(x - marquee_start_x_, y - marquee_start_y_) > drag_thresh) {
             marquee_moved_ = true;
         }
-        if (marquee_moved_ && doc_ && marquee_curve_) {
+        ComPtr<IDispatch> active_doc = GetDispatchProp(app_.Get(), L"ActiveDocument");
+        if (marquee_moved_ && active_doc && marquee_curve_) {
             const double x1 = std::min(marquee_start_x_, marquee_curr_x_);
             const double x2 = std::max(marquee_start_x_, marquee_curr_x_);
             const double y1 = std::min(marquee_start_y_, marquee_curr_y_);
             const double y2 = std::max(marquee_start_y_, marquee_curr_y_);
             Variant crv_v;
-            if (SUCCEEDED(CallMethod(doc_.Get(), L"CreateCurve", {}, &crv_v)) && crv_v.ToDispatch()) {
+            if (SUCCEEDED(CallMethod(active_doc.Get(), L"CreateCurve", {}, &crv_v)) && crv_v.ToDispatch()) {
                 ComPtr<IDispatch> mcrv = crv_v.ToDispatch();
                 Variant sp_v;
                 if (SUCCEEDED(CallMethod(mcrv.Get(), L"CreateSubPath", {Variant::FromDouble(x1), Variant::FromDouble(y1)}, &sp_v)) &&
@@ -737,6 +747,7 @@ void OutlineToolState::EndDrag(bool commit) {
 }
 
 HRESULT __stdcall OutlineToolState::OnLButtonUp(IDispatch* pt) {
+    ComPtr<OutlineToolState> self_guard(this, true);
     if (is_dragging_) {
         EndDrag(true);
         return S_OK;
@@ -870,6 +881,7 @@ bool OutlineToolState::HandleSingleClickAt(double x, double y) {
 }
 
 HRESULT __stdcall OutlineToolState::OnClick(IDispatch* pt, VARIANT_BOOL* Handled) {
+    ComPtr<OutlineToolState> self_guard(this, true);
     if (Handled) *Handled = VARIANT_FALSE;
     if (!pt || !app_) return S_OK;
     if (suppress_next_click_) {

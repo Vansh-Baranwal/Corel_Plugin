@@ -353,7 +353,7 @@ bool ShowOutlineInputDialog(
     }
 
     MSG msg;
-    while (!state.done && GetMessageW(&msg, nullptr, 0, 0) > 0) {
+    while (!state.done && IsWindow(dlg) && GetMessageW(&msg, nullptr, 0, 0) > 0) {
         if (msg.message == WM_KEYDOWN && msg.wParam == VK_ESCAPE) {
             SendMessageW(dlg, WM_CLOSE, 0, 0);
             continue;
