@@ -91,6 +91,7 @@ private:
     int HitTestHandle(double x, double y);
     void HideDragOverlays();
     void EndDrag(bool commit);
+    bool HandleSingleClickAt(double x, double y);
     HWND GetMainWindowHandle() const;
 
     std::atomic<ULONG> ref_count_{1};

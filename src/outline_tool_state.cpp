@@ -784,6 +784,9 @@ HRESULT __stdcall OutlineToolState::OnLButtonUp(IDispatch* pt) {
                     RunOutlineWorkflowForShapes(doc.Get(), picked);
                 }
             }
+        } else {
+            suppress_next_click_ = true;
+            HandleSingleClickAt(marquee_start_x_, marquee_start_y_);
         }
         marquee_moved_ = false;
     }
@@ -795,34 +798,17 @@ HRESULT __stdcall OutlineToolState::OnLButtonDblClick(IDispatch*) {
     return S_OK;
 }
 
-HRESULT __stdcall OutlineToolState::OnClick(IDispatch* pt, VARIANT_BOOL* Handled) {
-    if (Handled) *Handled = VARIANT_FALSE;
-    if (!pt || !app_) return S_OK;
-    if (suppress_next_click_) {
-        suppress_next_click_ = false;
-        if (Handled) *Handled = VARIANT_TRUE;
-        return S_OK;
-    }
-    if (is_dragging_) {
-        EndDrag(true);
-        if (Handled) *Handled = VARIANT_TRUE;
-        return S_OK;
-    }
-
-    const double x = GetDoubleProp(pt, L"x", 0.0);
-    const double y = GetDoubleProp(pt, L"y", 0.0);
-    if (HitTestHandle(x, y) >= 0) {
-        if (Handled) *Handled = VARIANT_TRUE;
-        return S_OK;
-    }
+bool OutlineToolState::HandleSingleClickAt(double x, double y) {
+    if (!app_) return false;
+    if (HitTestHandle(x, y) >= 0) return true;
 
     ComPtr<IDispatch> doc = GetDispatchProp(app_.Get(), L"ActiveDocument");
-    if (!doc) return S_OK;
+    if (!doc) return false;
     ComPtr<IDispatch> page = GetDispatchProp(doc.Get(), L"ActivePage");
-    if (!page) return S_OK;
+    if (!page) return false;
 
     ComPtr<IDispatch> clicked = PickShapeAtPoint(doc.Get(), page.Get(), x, y);
-    if (!clicked) return S_OK;
+    if (!clicked) return false;
 
     // If user clicked an outline-tagged shape directly, open dialog preloaded with its offset to edit
     OutlineMetadata existing_meta;
@@ -853,8 +839,7 @@ HRESULT __stdcall OutlineToolState::OnClick(IDispatch* pt, VARIANT_BOOL* Handled
             RefreshPageHandles();
             CallMethod(app_.Get(), L"Refresh");
         }
-        if (Handled) *Handled = VARIANT_TRUE;
-        return S_OK;
+        return true;
     }
 
     std::vector<ComPtr<IDispatch>> targets;
@@ -881,7 +866,28 @@ HRESULT __stdcall OutlineToolState::OnClick(IDispatch* pt, VARIANT_BOOL* Handled
     }
 
     RunOutlineWorkflowForShapes(doc.Get(), targets);
-    if (Handled) *Handled = VARIANT_TRUE;
+    return true;
+}
+
+HRESULT __stdcall OutlineToolState::OnClick(IDispatch* pt, VARIANT_BOOL* Handled) {
+    if (Handled) *Handled = VARIANT_FALSE;
+    if (!pt || !app_) return S_OK;
+    if (suppress_next_click_) {
+        suppress_next_click_ = false;
+        if (Handled) *Handled = VARIANT_TRUE;
+        return S_OK;
+    }
+    if (is_dragging_) {
+        EndDrag(true);
+        if (Handled) *Handled = VARIANT_TRUE;
+        return S_OK;
+    }
+
+    const double x = GetDoubleProp(pt, L"x", 0.0);
+    const double y = GetDoubleProp(pt, L"y", 0.0);
+    if (HandleSingleClickAt(x, y)) {
+        if (Handled) *Handled = VARIANT_TRUE;
+    }
     return S_OK;
 }
 
