@@ -4,8 +4,10 @@
 #include <oleauto.h>
 
 #include <cassert>
+#include <cmath>
 #include <iostream>
 
+#include "../src/boundary_engine.hpp"
 #include "../src/com_utils.hpp"
 #include "../src/vgcore_ids.hpp"
 
@@ -92,6 +94,143 @@ int main() {
                         live_ok = false;
                     }
                     PutProp(app.Get(), L"ActiveTool", Variant::FromInt(0));
+
+                    // End-to-end live boundary extraction, OuterOnly isolation, black color, and drag commit
+                    PutProp(doc.Get(), L"Unit", Variant::FromInt(cdrMillimeter));
+                    ComPtr<IDispatch> layer = GetDispatchProp(doc.Get(), L"ActiveLayer");
+                    Variant v_outer, v_inner;
+                    CallMethod(layer.Get(), L"CreateEllipse2", {Variant::FromDouble(50.0), Variant::FromDouble(50.0), Variant::FromDouble(20.0)}, &v_outer);
+                    CallMethod(layer.Get(), L"CreateEllipse2", {Variant::FromDouble(50.0), Variant::FromDouble(50.0), Variant::FromDouble(8.0)}, &v_inner);
+                    ComPtr<IDispatch> sh_outer = v_outer.ToDispatch();
+                    ComPtr<IDispatch> sh_inner = v_inner.ToDispatch();
+                    if (sh_outer && sh_inner) {
+                        CallMethod(sh_outer.Get(), L"AddToSelection");
+                        CallMethod(sh_inner.Get(), L"AddToSelection");
+                        ComPtr<IDispatch> sel = GetDispatchProp(app.Get(), L"ActiveSelection");
+                        Variant v_ring;
+                        if (sel && SUCCEEDED(CallMethod(sel.Get(), L"Combine", {}, &v_ring)) && v_ring.ToDispatch()) {
+                            ComPtr<IDispatch> ring = v_ring.ToDispatch();
+                            ExtractedBoundary eb;
+                            if (!ExtractAndClassifyBoundaries(app.Get(), doc.Get(), ring.Get(), &eb) ||
+                                eb.summary.outer_count != 1 || eb.summary.inner_count != 1) {
+                                std::wcerr << L"FAIL: Ring classification outer=" << eb.summary.outer_count
+                                           << L" inner=" << eb.summary.inner_count << L"\n";
+                                live_ok = false;
+                            }
+
+                            OutlineParams p_outer;
+                            p_outer.distance = 3.0;
+                            p_outer.unit = cdrMillimeter;
+                            p_outer.boundary_mode = BoundaryMode::OuterOnly;
+                            GeneratedOutlineResult res_outer;
+                            if (!CreateOutlineShapeAboveSource(app.Get(), doc.Get(), ring.Get(), p_outer, &res_outer) ||
+                                !res_outer.outline_shape) {
+                                std::wcerr << L"FAIL: CreateOutlineShapeAboveSource OuterOnly failed\n";
+                                live_ok = false;
+                            } else {
+                                ComPtr<IDispatch> oc = GetDispatchProp(res_outer.outline_shape.Get(), L"Curve");
+                                ComPtr<IDispatch> osps = oc ? GetDispatchProp(oc.Get(), L"SubPaths") : nullptr;
+                                const int cnt = osps ? GetIntProp(osps.Get(), L"Count", 0) : 0;
+                                if (cnt != 1) {
+                                    std::wcerr << L"FAIL: OuterOnly produced " << cnt << L" subpaths (expected 1)\n";
+                                    live_ok = false;
+                                }
+                            }
+
+                            ComPtr<IDispatch> ring_ol = GetDispatchProp(ring.Get(), L"Outline");
+                            if (ring_ol) CallMethod(ring_ol.Get(), L"SetNoOutline");
+
+                            OutlineParams p_both;
+                            p_both.distance = 3.0;
+                            p_both.unit = cdrMillimeter;
+                            p_both.boundary_mode = BoundaryMode::Both;
+                            GeneratedOutlineResult res_both;
+                            if (!CreateOutlineShapeAboveSource(app.Get(), doc.Get(), ring.Get(), p_both, &res_both) ||
+                                !res_both.outline_shape) {
+                                std::wcerr << L"FAIL: CreateOutlineShapeAboveSource Both failed\n";
+                                live_ok = false;
+                            } else {
+                                ComPtr<IDispatch> ol = GetDispatchProp(res_both.outline_shape.Get(), L"Outline");
+                                ComPtr<IDispatch> clr = ol ? GetDispatchProp(ol.Get(), L"Color") : nullptr;
+                                if (clr) CallMethod(clr.Get(), L"ConvertToRGB");
+                                const int r = clr ? GetIntProp(clr.Get(), L"RGBRed", -1) : -1;
+                                const int g = clr ? GetIntProp(clr.Get(), L"RGBGreen", -1) : -1;
+                                const int b = clr ? GetIntProp(clr.Get(), L"RGBBlue", -1) : -1;
+                                if (r != 0 || g != 0 || b != 0) {
+                                    std::wcerr << L"FAIL: Default outline color RGB=(" << r << L"," << g << L"," << b << L") expected black\n";
+                                    live_ok = false;
+                                }
+                                const double w_before = GetDoubleProp(res_both.outline_shape.Get(), L"SizeWidth", 0.0);
+                                OutlineMetadata new_meta;
+                                if (!UpdateOutlineShapeOffset(
+                                        app.Get(), doc.Get(), res_both.outline_shape.Get(), res_both.metadata, 6.0, &new_meta)) {
+                                    std::wcerr << L"FAIL: UpdateOutlineShapeOffset failed\n";
+                                    live_ok = false;
+                                } else {
+                                    const double w_after = GetDoubleProp(res_both.outline_shape.Get(), L"SizeWidth", 0.0);
+                                    if (std::fabs(w_after - (w_before + 6.0)) > 0.5) {
+                                        std::wcerr << L"FAIL: SizeWidth did not persist after update: before="
+                                                   << w_before << L" after=" << w_after << L"\n";
+                                        live_ok = false;
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    // Multi-object Common Boundary tests (overlapping union + concentric nested hole)
+                    Variant vc1, vc2, vo, vi;
+                    CallMethod(layer.Get(), L"CreateEllipse2", {Variant::FromDouble(150.0), Variant::FromDouble(50.0), Variant::FromDouble(15.0)}, &vc1);
+                    CallMethod(layer.Get(), L"CreateEllipse2", {Variant::FromDouble(165.0), Variant::FromDouble(50.0), Variant::FromDouble(15.0)}, &vc2);
+                    if (vc1.ToDispatch() && vc2.ToDispatch()) {
+                        std::vector<ComPtr<IDispatch>> ov_shapes = {vc1.ToDispatch(), vc2.ToDispatch()};
+                        OutlineParams p_common;
+                        p_common.distance = 3.0;
+                        p_common.unit = cdrMillimeter;
+                        p_common.multi_mode = MultiObjectMode::Common;
+                        p_common.boundary_mode = BoundaryMode::Both;
+                        GeneratedOutlineResult res_ov;
+                        if (!CreateCommonOutlineForShapes(app.Get(), doc.Get(), ov_shapes, p_common, &res_ov) ||
+                            !res_ov.outline_shape) {
+                            std::wcerr << L"FAIL: CreateCommonOutlineForShapes overlapping failed\n";
+                            live_ok = false;
+                        } else {
+                            ComPtr<IDispatch> oc = GetDispatchProp(res_ov.outline_shape.Get(), L"Curve");
+                            ComPtr<IDispatch> osps = oc ? GetDispatchProp(oc.Get(), L"SubPaths") : nullptr;
+                            const int cnt = osps ? GetIntProp(osps.Get(), L"Count", 0) : 0;
+                            if (cnt != 1) {
+                                std::wcerr << L"FAIL: Overlapping Common produced " << cnt << L" subpaths (expected 1)\n";
+                                live_ok = false;
+                            }
+                        }
+                    }
+
+                    CallMethod(layer.Get(), L"CreateEllipse2", {Variant::FromDouble(220.0), Variant::FromDouble(50.0), Variant::FromDouble(20.0)}, &vo);
+                    CallMethod(layer.Get(), L"CreateEllipse2", {Variant::FromDouble(220.0), Variant::FromDouble(50.0), Variant::FromDouble(8.0)}, &vi);
+                    if (vo.ToDispatch() && vi.ToDispatch()) {
+                        std::vector<ComPtr<IDispatch>> conc_shapes = {vo.ToDispatch(), vi.ToDispatch()};
+                        OutlineParams p_conc;
+                        p_conc.distance = 3.0;
+                        p_conc.unit = cdrMillimeter;
+                        p_conc.multi_mode = MultiObjectMode::Common;
+                        p_conc.boundary_mode = BoundaryMode::Both;
+                        GeneratedOutlineResult res_conc;
+                        if (!CreateCommonOutlineForShapes(app.Get(), doc.Get(), conc_shapes, p_conc, &res_conc) ||
+                            !res_conc.outline_shape) {
+                            std::wcerr << L"FAIL: CreateCommonOutlineForShapes concentric Both failed\n";
+                            live_ok = false;
+                        } else {
+                            ComPtr<IDispatch> oc = GetDispatchProp(res_conc.outline_shape.Get(), L"Curve");
+                            ComPtr<IDispatch> osps = oc ? GetDispatchProp(oc.Get(), L"SubPaths") : nullptr;
+                            const int cnt = osps ? GetIntProp(osps.Get(), L"Count", 0) : 0;
+                            if (cnt != 2) {
+                                std::wcerr << L"FAIL: Concentric Common Both produced " << cnt << L" subpaths (expected 2)\n";
+                                live_ok = false;
+                            }
+                        }
+                    }
+
+                    PutProp(doc.Get(), L"Dirty", Variant::FromBool(false));
                     CallMethod(doc.Get(), L"Close");
                 } else {
                     std::cout << "[WARN] CreateDocument unavailable; skipping ToolState roundtrip\n";

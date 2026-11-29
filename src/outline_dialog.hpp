@@ -12,6 +12,7 @@ struct BoundarySummary {
     int outer_count = 0;
     int inner_count = 0;
     int open_count = 0;
+    int selected_shape_count = 1;
 };
 
 /**

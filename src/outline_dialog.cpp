@@ -16,6 +16,7 @@ enum ControlId : int {
     kCtrlInnerDirCombo = 1005,
     kCtrlCornerCombo = 1006,
     kCtrlStrokeWidthEdit = 1007,
+    kCtrlMultiModeCombo = 1008,
     kCtrlOkBtn = IDOK,
     kCtrlCancelBtn = IDCANCEL,
 };
@@ -28,6 +29,7 @@ struct DialogState {
     bool accepted = false;
     HWND hwnd_dist = nullptr;
     HWND hwnd_unit = nullptr;
+    HWND hwnd_multi = nullptr;
     HWND hwnd_boundary = nullptr;
     HWND hwnd_inner_dir = nullptr;
     HWND hwnd_corner = nullptr;
@@ -104,9 +106,8 @@ bool TryParseDouble(const std::wstring& s, double* out) {
 void UpdateInnerDirectionEnable(DialogState* state) {
     if (!state || !state->hwnd_boundary || !state->hwnd_inner_dir) return;
     int sel = static_cast<int>(SendMessageW(state->hwnd_boundary, CB_GETCURSEL, 0, 0));
-    bool has_inner = (sel != static_cast<int>(BoundaryMode::OuterOnly)) &&
-                     (state->summary && state->summary->inner_count > 0);
-    EnableWindow(state->hwnd_inner_dir, has_inner ? TRUE : FALSE);
+    bool enable_inner = (sel != static_cast<int>(BoundaryMode::OuterOnly));
+    EnableWindow(state->hwnd_inner_dir, enable_inner ? TRUE : FALSE);
 }
 
 LRESULT CALLBACK OutlineDialogWndProc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) {
@@ -121,8 +122,16 @@ LRESULT CALLBACK OutlineDialogWndProc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM
         state->ui_font = CreateUiFont(hwnd);
         HFONT f = state->ui_font;
 
+        const bool is_multi = (state->summary && state->summary->selected_shape_count > 1);
         wchar_t summary_buf[192]{};
-        if (state->summary) {
+        if (state->summary && is_multi) {
+            swprintf_s(
+                summary_buf,
+                L"Selected %d objects (%d outer, %d inner boundaries)",
+                state->summary->selected_shape_count,
+                state->summary->outer_count,
+                state->summary->inner_count);
+        } else if (state->summary) {
             swprintf_s(
                 summary_buf,
                 L"Detected boundaries: %d outer, %d inner (hole)%s",
@@ -150,15 +159,30 @@ LRESULT CALLBACK OutlineDialogWndProc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM
         }
         SendMessageW(state->hwnd_unit, CB_SETCURSEL, unit_sel, 0);
 
-        AddLabel(hwnd, f, 16, 78, 130, 20, L"Boundaries:", -1);
-        state->hwnd_boundary = AddCombo(hwnd, f, 152, 75, 208, 120, kCtrlBoundaryCombo);
+        int y_off = 0;
+        if (is_multi) {
+            AddLabel(hwnd, f, 16, 78, 130, 20, L"Multi-Object Mode:", -1);
+            state->hwnd_multi = AddCombo(hwnd, f, 152, 75, 208, 100, kCtrlMultiModeCombo);
+            SendMessageW(
+                state->hwnd_multi, CB_ADDSTRING, 0,
+                reinterpret_cast<LPARAM>(L"Separate (Each Object)"));
+            SendMessageW(
+                state->hwnd_multi, CB_ADDSTRING, 0,
+                reinterpret_cast<LPARAM>(L"Common Boundary (Merged)"));
+            SendMessageW(
+                state->hwnd_multi, CB_SETCURSEL, static_cast<int>(state->params->multi_mode), 0);
+            y_off = 34;
+        }
+
+        AddLabel(hwnd, f, 16, 78 + y_off, 130, 20, L"Boundaries:", -1);
+        state->hwnd_boundary = AddCombo(hwnd, f, 152, 75 + y_off, 208, 120, kCtrlBoundaryCombo);
         SendMessageW(state->hwnd_boundary, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"Both (Outer + Inner)"));
         SendMessageW(state->hwnd_boundary, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"Outer Boundary Only"));
         SendMessageW(state->hwnd_boundary, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"Inner Boundary Only (Holes)"));
         SendMessageW(state->hwnd_boundary, CB_SETCURSEL, static_cast<int>(state->params->boundary_mode), 0);
 
-        AddLabel(hwnd, f, 16, 112, 130, 20, L"Inner Hole Offset:", -1);
-        state->hwnd_inner_dir = AddCombo(hwnd, f, 152, 109, 208, 100, kCtrlInnerDirCombo);
+        AddLabel(hwnd, f, 16, 112 + y_off, 130, 20, L"Inner Hole Offset:", -1);
+        state->hwnd_inner_dir = AddCombo(hwnd, f, 152, 109 + y_off, 208, 100, kCtrlInnerDirCombo);
         SendMessageW(
             state->hwnd_inner_dir, CB_ADDSTRING, 0,
             reinterpret_cast<LPARAM>(L"Standard Solid (Outer +, Hole -)"));
@@ -167,29 +191,29 @@ LRESULT CALLBACK OutlineDialogWndProc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM
             reinterpret_cast<LPARAM>(L"Expand Both Outward (+)"));
         SendMessageW(state->hwnd_inner_dir, CB_SETCURSEL, static_cast<int>(state->params->inner_direction), 0);
 
-        AddLabel(hwnd, f, 16, 146, 130, 20, L"Corner Style:", -1);
-        state->hwnd_corner = AddCombo(hwnd, f, 152, 143, 208, 120, kCtrlCornerCombo);
+        AddLabel(hwnd, f, 16, 146 + y_off, 130, 20, L"Corner Style:", -1);
+        state->hwnd_corner = AddCombo(hwnd, f, 152, 143 + y_off, 208, 120, kCtrlCornerCombo);
         SendMessageW(state->hwnd_corner, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"Round"));
         SendMessageW(state->hwnd_corner, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"Miter"));
         SendMessageW(state->hwnd_corner, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"Bevel"));
         SendMessageW(state->hwnd_corner, CB_SETCURSEL, static_cast<int>(state->params->corner_choice), 0);
 
-        AddLabel(hwnd, f, 16, 180, 130, 20, L"Outline Width (pt):", -1);
+        AddLabel(hwnd, f, 16, 180 + y_off, 130, 20, L"Outline Width (pt):", -1);
         wchar_t width_buf[64]{};
         swprintf_s(width_buf, L"%.3g", state->params->outline_width_pt);
-        state->hwnd_width = AddEdit(hwnd, f, 152, 177, 100, 24, kCtrlStrokeWidthEdit, width_buf);
+        state->hwnd_width = AddEdit(hwnd, f, 152, 177 + y_off, 100, 24, kCtrlStrokeWidthEdit, width_buf);
 
         HWND btn_ok = CreateWindowExW(
             0, L"BUTTON", L"Create Outline",
             WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_DEFPUSHBUTTON,
-            ScaleDpi(hwnd, 152), ScaleDpi(hwnd, 218), ScaleDpi(hwnd, 112), ScaleDpi(hwnd, 28),
+            ScaleDpi(hwnd, 152), ScaleDpi(hwnd, 218 + y_off), ScaleDpi(hwnd, 112), ScaleDpi(hwnd, 28),
             hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(kCtrlOkBtn)), nullptr, nullptr);
         SendMessageW(btn_ok, WM_SETFONT, reinterpret_cast<WPARAM>(f), TRUE);
 
         HWND btn_cancel = CreateWindowExW(
             0, L"BUTTON", L"Cancel",
             WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON,
-            ScaleDpi(hwnd, 272), ScaleDpi(hwnd, 218), ScaleDpi(hwnd, 88), ScaleDpi(hwnd, 28),
+            ScaleDpi(hwnd, 272), ScaleDpi(hwnd, 218 + y_off), ScaleDpi(hwnd, 88), ScaleDpi(hwnd, 28),
             hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(kCtrlCancelBtn)), nullptr, nullptr);
         SendMessageW(btn_cancel, WM_SETFONT, reinterpret_cast<WPARAM>(f), TRUE);
 
@@ -226,6 +250,10 @@ LRESULT CALLBACK OutlineDialogWndProc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM
                 state->params->unit = units[static_cast<size_t>(unit_idx)].cdr_unit;
             }
             state->params->distance = dist;
+            if (state->hwnd_multi) {
+                state->params->multi_mode =
+                    static_cast<MultiObjectMode>(SendMessageW(state->hwnd_multi, CB_GETCURSEL, 0, 0));
+            }
             state->params->boundary_mode =
                 static_cast<BoundaryMode>(SendMessageW(state->hwnd_boundary, CB_GETCURSEL, 0, 0));
             state->params->inner_direction =
@@ -305,7 +333,7 @@ bool ShowOutlineInputDialog(
     }
 
     int w = ScaleDpi(parent_hwnd, 384);
-    int h = ScaleDpi(parent_hwnd, 296);
+    int h = ScaleDpi(parent_hwnd, (summary.selected_shape_count > 1) ? 330 : 296);
     int x = parent_rect.left + ((parent_rect.right - parent_rect.left) - w) / 2;
     int y = parent_rect.top + ((parent_rect.bottom - parent_rect.top) - h) / 2;
 

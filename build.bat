@@ -29,7 +29,7 @@ echo === Building and running C++ unit and host tests ===
 cmd /c "call "%VCVARS_DIR%\vcvars64.bat" >nul && cl %CFLAGS% tests\test_geometry.cpp /Fe:build\test_geometry.exe /Fo:build\test\"
 if !errorlevel! neq 0 exit /b !errorlevel!
 
-cmd /c "call "%VCVARS_DIR%\vcvars64.bat" >nul && cl %CFLAGS% tests\test_plugin_host.cpp /Fe:build\test_plugin_host.exe /Fo:build\test_ /link ole32.lib oleaut32.lib"
+cmd /c "call "%VCVARS_DIR%\vcvars64.bat" >nul && cl %CFLAGS% tests\test_plugin_host.cpp src\boundary_engine.cpp /Fe:build\test_plugin_host.exe /Fo:build\test\ /link ole32.lib oleaut32.lib"
 if !errorlevel! neq 0 exit /b !errorlevel!
 
 build\test_geometry.exe

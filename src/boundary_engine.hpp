@@ -56,6 +56,26 @@ bool CreateOutlineShapeAboveSource(
     GeneratedOutlineResult* out);
 
 /**
+ * Extracts and classifies the merged common boundary across `shapes`
+ * (welding overlapping shapes while preserving enclosed/nested holes).
+ */
+bool ExtractCommonMergedBoundary(
+    IDispatch* app,
+    IDispatch* doc,
+    const std::vector<ComPtr<IDispatch>>& shapes,
+    ExtractedBoundary* out);
+
+/**
+ * Creates a single common outline shape above the topmost shape in `shapes`.
+ */
+bool CreateCommonOutlineForShapes(
+    IDispatch* app,
+    IDispatch* doc,
+    const std::vector<ComPtr<IDispatch>>& shapes,
+    const OutlineParams& params,
+    GeneratedOutlineResult* out);
+
+/**
  * Recomputes an existing outline-tagged Shape from its stored base Curve and a new
  * offset distance (used during interactive handle drag commit).
  */

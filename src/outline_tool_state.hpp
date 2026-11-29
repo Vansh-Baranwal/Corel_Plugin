@@ -83,6 +83,9 @@ public:
     /** Runs the click-and-create workflow on `source_shape` directly (also used for v16 fallback). */
     bool RunOutlineWorkflowForShape(IDispatch* doc, IDispatch* source_shape);
 
+    /** Runs the workflow for 1 or more selected shapes (supporting Separate vs Common boundary). */
+    bool RunOutlineWorkflowForShapes(IDispatch* doc, const std::vector<ComPtr<IDispatch>>& shapes);
+
 private:
     void ClearHandles();
     int HitTestHandle(double x, double y);
@@ -96,6 +99,7 @@ private:
     ComPtr<IDispatch> doc_;
     ComPtr<IDispatch> preview_curve_;
     ComPtr<IDispatch> preview_text_;
+    ComPtr<IDispatch> marquee_curve_;
     std::vector<ActiveHandleEntry> handles_;
     OutlineParams last_params_;
 
@@ -108,6 +112,15 @@ private:
     ULONGLONG last_preview_tick_ = 0;
     ExtractedBoundary drag_cached_extracted_;
     bool drag_has_cached_extracted_ = false;
+
+    // Marquee selection drag state
+    bool is_marquee_ = false;
+    bool marquee_moved_ = false;
+    bool suppress_next_click_ = false;
+    double marquee_start_x_ = 0.0;
+    double marquee_start_y_ = 0.0;
+    double marquee_curr_x_ = 0.0;
+    double marquee_curr_y_ = 0.0;
 };
 
 }  // namespace corel_outline

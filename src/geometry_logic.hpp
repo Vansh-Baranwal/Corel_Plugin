@@ -61,6 +61,11 @@ inline double ConvertUnitExact(double value, int from_cdr_unit, int to_cdr_unit)
     return inches / to->inches_per_unit;
 }
 
+enum class MultiObjectMode {
+    Separate = 0,
+    Common = 1,
+};
+
 struct OutlineParams {
     double distance = 3.0;  // In `unit`
     int unit = 3;           // cdrMillimeter
@@ -68,6 +73,7 @@ struct OutlineParams {
     InnerDirection inner_direction = InnerDirection::StandardSolid;
     CornerChoice corner_choice = CornerChoice::Round;
     double outline_width_pt = 0.5;
+    MultiObjectMode multi_mode = MultiObjectMode::Separate;
 };
 
 struct OutlineMetadata {
@@ -143,9 +149,15 @@ struct SubpathBounds {
     double top = 0.0;
     double abs_area = 0.0;
 
+    double BBoxArea() const {
+        return (std::max)(0.0, right - left) * (std::max)(0.0, top - bottom);
+    }
+
     bool CanContain(const SubpathBounds& inner, double eps = 1e-6) const {
         if (!closed) return false;
-        if (abs_area <= inner.abs_area + eps) return false;
+        const double outer_a = (abs_area > eps) ? abs_area : BBoxArea();
+        const double inner_a = (inner.abs_area > eps) ? inner.abs_area : inner.BBoxArea();
+        if (outer_a <= inner_a + eps) return false;
         return left <= inner.left + eps && right >= inner.right - eps &&
                bottom <= inner.bottom + eps && top >= inner.top - eps;
     }
