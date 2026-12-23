@@ -1,7 +1,11 @@
 #include "boundary_engine.hpp"
 
+#include <objidl.h>
+#include <gdiplus.h>
 #include <cmath>
+#include <cstdio>
 
+#include "image_tracer.hpp"
 #include "vgcore_ids.hpp"
 
 namespace corel_outline {
@@ -41,11 +45,164 @@ int MapCornerType(CornerChoice c) {
     return cdrContourCornerRound;
 }
 
-/** Recursively gathers curves from a Shape (including Groups and Text) into `target_curve`. */
+void AppendRectSubpath(IDispatch* curve, double left, double bottom, double w, double h) {
+    if (!curve || w <= 1e-6 || h <= 1e-6) return;
+    Variant sp_v;
+    if (FAILED(CallMethod(curve, L"CreateSubPath", {Variant::FromDouble(left), Variant::FromDouble(bottom)}, &sp_v)) ||
+        !sp_v.ToDispatch()) {
+        return;
+    }
+    ComPtr<IDispatch> sp = sp_v.ToDispatch();
+    CallMethod(sp.Get(), L"AppendLineSegment", {Variant::FromDouble(left + w), Variant::FromDouble(bottom), Variant::FromBool(false)});
+    CallMethod(sp.Get(), L"AppendLineSegment", {Variant::FromDouble(left + w), Variant::FromDouble(bottom + h), Variant::FromBool(false)});
+    CallMethod(sp.Get(), L"AppendLineSegment", {Variant::FromDouble(left), Variant::FromDouble(bottom + h), Variant::FromBool(false)});
+    PutProp(sp.Get(), L"Closed", Variant::FromBool(true));
+}
+
+void AppendBitmapShapeBoundary(IDispatch* doc, IDispatch* shape, IDispatch* target_curve) {
+    if (!doc || !shape || !target_curve) return;
+
+    double bx = 0.0, by = 0.0, bw = 0.0, bh = 0.0;
+    if (FAILED(CallMethod(
+            shape,
+            L"GetBoundingBox",
+            {
+                Variant::ByRefDouble(&bx),
+                Variant::ByRefDouble(&by),
+                Variant::ByRefDouble(&bw),
+                Variant::ByRefDouble(&bh),
+                Variant::FromBool(false),
+            })) ||
+        bw <= 1e-6 || bh <= 1e-6) {
+        return;
+    }
+
+    const int kMaxDim = 384;
+    int exp_w = kMaxDim;
+    int exp_h = kMaxDim;
+    if (bw >= bh) {
+        exp_h = (std::max)(32, static_cast<int>(std::lround((bh / bw) * kMaxDim)));
+    } else {
+        exp_w = (std::max)(32, static_cast<int>(std::lround((bw / bh) * kMaxDim)));
+    }
+
+    wchar_t temp_dir[MAX_PATH]{};
+    GetTempPathW(MAX_PATH, temp_dir);
+    wchar_t tmp_png[MAX_PATH]{};
+    swprintf_s(
+        tmp_png,
+        L"%scorel_outline_bmp_%lu_%llu.png",
+        temp_dir,
+        GetCurrentProcessId(),
+        static_cast<unsigned long long>(GetTickCount64()));
+
+    CallMethod(shape, L"CreateSelection");
+    Variant flt_v;
+    HRESULT exp_hr = CallMethod(
+        doc,
+        L"ExportBitmap",
+        {
+            Variant::FromString(tmp_png),
+            Variant::FromInt(802),   // cdrPNG
+            Variant::FromInt(2),     // cdrSelection
+            Variant::FromInt(4),     // cdrRGBColorImage
+            Variant::FromInt(exp_w),
+            Variant::FromInt(exp_h),
+            Variant::FromInt(72),
+            Variant::FromInt(72),
+            Variant::FromInt(1),     // cdrNormalAntiAliasing
+            Variant::FromBool(false),
+            Variant::FromBool(true), // Transparent
+        },
+        &flt_v);
+    if (SUCCEEDED(exp_hr) && flt_v.ToDispatch()) {
+        CallMethod(flt_v.ToDispatch().Get(), L"Finish");
+    }
+
+    std::vector<ImagePolygon> polygons;
+    int img_w = 0;
+    int img_h = 0;
+
+    static struct GdiplusInitGuard {
+        ULONG_PTR token = 0;
+        bool ok = false;
+        GdiplusInitGuard() {
+            Gdiplus::GdiplusStartupInput input;
+            ok = (Gdiplus::GdiplusStartup(&token, &input, nullptr) == Gdiplus::Ok);
+        }
+        ~GdiplusInitGuard() {
+            if (ok && token) Gdiplus::GdiplusShutdown(token);
+        }
+    } gdiplus_guard;
+
+    if (gdiplus_guard.ok && GetFileAttributesW(tmp_png) != INVALID_FILE_ATTRIBUTES) {
+        Gdiplus::Bitmap bmp(tmp_png);
+        if (bmp.GetLastStatus() == Gdiplus::Ok && bmp.GetWidth() > 1 && bmp.GetHeight() > 1) {
+            img_w = static_cast<int>(bmp.GetWidth());
+            img_h = static_cast<int>(bmp.GetHeight());
+            Gdiplus::Rect rc(0, 0, img_w, img_h);
+            Gdiplus::BitmapData data{};
+            if (bmp.LockBits(&rc, Gdiplus::ImageLockModeRead, PixelFormat32bppARGB, &data) == Gdiplus::Ok) {
+                std::vector<uint8_t> tight(static_cast<size_t>(img_w) * static_cast<size_t>(img_h) * 4);
+                const auto* src = static_cast<const uint8_t*>(data.Scan0);
+                for (int y = 0; y < img_h; ++y) {
+                    std::memcpy(
+                        tight.data() + static_cast<size_t>(y) * static_cast<size_t>(img_w) * 4,
+                        src + static_cast<size_t>(y) * static_cast<size_t>(data.Stride),
+                        static_cast<size_t>(img_w) * 4);
+                }
+                bmp.UnlockBits(&data);
+                polygons = ExtractImageBoundaryPolygons(tight.data(), img_w, img_h, 1.25);
+            }
+        }
+    }
+    DeleteFileW(tmp_png);
+
+    if (polygons.empty() || img_w <= 0 || img_h <= 0) {
+        AppendRectSubpath(target_curve, bx, by, bw, bh);
+        return;
+    }
+
+    for (const auto& poly : polygons) {
+        if (poly.points.size() < 3) continue;
+        auto to_doc_x = [&](double px) { return bx + (px / static_cast<double>(img_w)) * bw; };
+        auto to_doc_y = [&](double py) {
+            return by + ((static_cast<double>(img_h) - py) / static_cast<double>(img_h)) * bh;
+        };
+
+        Variant sp_v;
+        if (FAILED(CallMethod(
+                target_curve,
+                L"CreateSubPath",
+                {Variant::FromDouble(to_doc_x(poly.points[0].x)), Variant::FromDouble(to_doc_y(poly.points[0].y))},
+                &sp_v)) ||
+            !sp_v.ToDispatch()) {
+            continue;
+        }
+        ComPtr<IDispatch> sp = sp_v.ToDispatch();
+        for (size_t i = 1; i < poly.points.size(); ++i) {
+            CallMethod(
+                sp.Get(),
+                L"AppendLineSegment",
+                {
+                    Variant::FromDouble(to_doc_x(poly.points[i].x)),
+                    Variant::FromDouble(to_doc_y(poly.points[i].y)),
+                    Variant::FromBool(false),
+                });
+        }
+        PutProp(sp.Get(), L"Closed", Variant::FromBool(true));
+    }
+}
+
+/** Recursively gathers curves from a Shape (including Groups, Text, and Bitmaps) into `target_curve`. */
 void CollectShapeCurves(IDispatch* doc, IDispatch* shape, IDispatch* target_curve) {
     if (!shape || !target_curve) return;
     const int type = GetIntProp(shape, L"Type", cdrNoShape);
-    if (type == cdrNoShape || type == cdrBitmapShape || type == cdrGuidelineShape) {
+    if (type == cdrNoShape || type == cdrGuidelineShape) {
+        return;
+    }
+    if (type == cdrBitmapShape) {
+        AppendBitmapShapeBoundary(doc, shape, target_curve);
         return;
     }
     if (type == cdrGroupShape || type == cdrSelectionShape) {

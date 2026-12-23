@@ -230,6 +230,55 @@ int main() {
                         }
                     }
 
+                    // Live Bitmap (cdrBitmapShape) silhouette + inner hole outline test
+                    Variant vb1, vb2;
+                    CallMethod(layer.Get(), L"CreateEllipse2", {Variant::FromDouble(300.0), Variant::FromDouble(50.0), Variant::FromDouble(20.0)}, &vb1);
+                    CallMethod(layer.Get(), L"CreateEllipse2", {Variant::FromDouble(300.0), Variant::FromDouble(50.0), Variant::FromDouble(8.0)}, &vb2);
+                    if (vb1.ToDispatch() && vb2.ToDispatch()) {
+                        CallMethod(doc.Get(), L"ClearSelection");
+                        CallMethod(vb1.ToDispatch().Get(), L"AddToSelection");
+                        CallMethod(vb2.ToDispatch().Get(), L"AddToSelection");
+                        ComPtr<IDispatch> selb = GetDispatchProp(app.Get(), L"ActiveSelection");
+                        Variant v_comb;
+                        if (selb && SUCCEEDED(CallMethod(selb.Get(), L"Combine", {}, &v_comb)) && v_comb.ToDispatch()) {
+                            ComPtr<IDispatch> comb = v_comb.ToDispatch();
+                            ComPtr<IDispatch> fl = GetDispatchProp(comb.Get(), L"Fill");
+                            Variant clr_r;
+                            if (fl && SUCCEEDED(CallMethod(app.Get(), L"CreateRGBColor", {Variant::FromInt(220), Variant::FromInt(0), Variant::FromInt(0)}, &clr_r))) {
+                                CallMethod(fl.Get(), L"ApplyUniformFill", {clr_r});
+                            }
+                            ComPtr<IDispatch> ol = GetDispatchProp(comb.Get(), L"Outline");
+                            if (ol) CallMethod(ol.Get(), L"SetNoOutline");
+
+                            Variant v_bmp;
+                            if (SUCCEEDED(CallMethod(
+                                    comb.Get(),
+                                    L"ConvertToBitmapEx",
+                                    {Variant::FromInt(4), Variant::FromBool(false), Variant::FromBool(true), Variant::FromInt(72)},
+                                    &v_bmp)) &&
+                                v_bmp.ToDispatch()) {
+                                ComPtr<IDispatch> bmp_sh = v_bmp.ToDispatch();
+                                ExtractedBoundary eb_bmp;
+                                if (!ExtractAndClassifyBoundaries(app.Get(), doc.Get(), bmp_sh.Get(), &eb_bmp) ||
+                                    eb_bmp.summary.outer_count != 1 || eb_bmp.summary.inner_count != 1) {
+                                    std::wcerr << L"FAIL: Bitmap classification outer=" << eb_bmp.summary.outer_count
+                                               << L" inner=" << eb_bmp.summary.inner_count << L"\n";
+                                    live_ok = false;
+                                } else {
+                                    OutlineParams p_bmp;
+                                    p_bmp.distance = 2.0;
+                                    p_bmp.unit = cdrMillimeter;
+                                    GeneratedOutlineResult res_bmp;
+                                    if (!CreateOutlineShapeAboveSource(app.Get(), doc.Get(), bmp_sh.Get(), p_bmp, &res_bmp) ||
+                                        !res_bmp.outline_shape) {
+                                        std::wcerr << L"FAIL: CreateOutlineShapeAboveSource on Bitmap failed\n";
+                                        live_ok = false;
+                                    }
+                                }
+                            }
+                        }
+                    }
+
                     PutProp(doc.Get(), L"Dirty", Variant::FromBool(false));
                     CallMethod(doc.Get(), L"Close");
                 } else {

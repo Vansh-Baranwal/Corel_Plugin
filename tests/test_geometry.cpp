@@ -4,6 +4,7 @@
 #include <vector>
 
 #include "../src/geometry_logic.hpp"
+#include "../src/image_tracer.hpp"
 
 using namespace corel_outline;
 
@@ -163,6 +164,54 @@ void TestCurveSerializationRoundTrip() {
     std::cout << "[PASS] TestCurveSerializationRoundTrip\n";
 }
 
+void TestImageBoundaryExtraction() {
+    // 1. Alpha-transparent 64x64 ring (outer r=24, inner hole r=10)
+    const int W = 64, H = 64;
+    std::vector<uint8_t> alpha_ring(static_cast<size_t>(W) * H * 4, 0);
+    for (int y = 0; y < H; ++y) {
+        for (int x = 0; x < W; ++x) {
+            const double d = std::hypot(x - 32.0, y - 32.0);
+            if (d <= 24.0 && d >= 10.0) {
+                const size_t idx = (static_cast<size_t>(y) * W + x) * 4;
+                alpha_ring[idx + 2] = 220;
+                alpha_ring[idx + 3] = 255;
+            }
+        }
+    }
+    auto polys_alpha = ExtractImageBoundaryPolygons(alpha_ring.data(), W, H, 1.0);
+    assert(polys_alpha.size() == 2);
+
+    // 2. Opaque white-background 64x64 square with an interior white hole
+    std::vector<uint8_t> opaque_hole(static_cast<size_t>(W) * H * 4, 255);
+    for (int y = 10; y < 54; ++y) {
+        for (int x = 10; x < 54; ++x) {
+            if (x >= 24 && x < 40 && y >= 24 && y < 40) continue;  // interior white hole (16x16 = 256 px)
+            const size_t idx = (static_cast<size_t>(y) * W + x) * 4;
+            opaque_hole[idx + 0] = 20;
+            opaque_hole[idx + 1] = 40;
+            opaque_hole[idx + 2] = 200;
+            opaque_hole[idx + 3] = 255;
+        }
+    }
+    auto polys_opaque = ExtractImageBoundaryPolygons(opaque_hole.data(), W, H, 1.0);
+    assert(polys_opaque.size() == 2);
+
+    // 3. Full-bleed gradient photo (different corner colors) -> 1 bounding rect
+    std::vector<uint8_t> photo(static_cast<size_t>(W) * H * 4, 255);
+    for (int y = 0; y < H; ++y) {
+        for (int x = 0; x < W; ++x) {
+            const size_t idx = (static_cast<size_t>(y) * W + x) * 4;
+            photo[idx + 0] = static_cast<uint8_t>(x * 4);
+            photo[idx + 1] = static_cast<uint8_t>(y * 4);
+            photo[idx + 2] = static_cast<uint8_t>((x + y) * 2);
+            photo[idx + 3] = 255;
+        }
+    }
+    auto polys_photo = ExtractImageBoundaryPolygons(photo.data(), W, H, 1.0);
+    assert(polys_photo.size() == 1);
+    std::cout << "[PASS] TestImageBoundaryExtraction\n";
+}
+
 }  // namespace
 
 int main() {
@@ -171,6 +220,7 @@ int main() {
     TestMetadataRoundTrip();
     TestDragProjectionAndFormatting();
     TestCurveSerializationRoundTrip();
+    TestImageBoundaryExtraction();
     std::cout << "All geometry & metadata unit tests passed.\n";
     return 0;
 }
